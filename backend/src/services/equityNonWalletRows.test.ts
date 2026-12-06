@@ -281,12 +281,23 @@ test('charge type allows OUR and SHA, defaults to OUR, refuses BEN', () => {
 // Purpose codes
 // ---------------------------------------------------------------------------
 
-test('EFT purpose code must be numeric', () => {
+test('EFT purpose code accepts a numeric or an alphabetic code (temporarily permissive)', () => {
   assert.deepEqual(validateEftInput({ ...EFT, purposeCode: '58' }), []);
   assert.deepEqual(validateEftInput({ ...EFT, purposeCode: '7' }), []);
-  assert.deepEqual(codes(validateEftInput({ ...EFT, purposeCode: 'SALA' })), ['EQ_PURPOSE_CODE_INVALID']);
-  assert.deepEqual(codes(validateEftInput({ ...EFT, purposeCode: '' })), ['EQ_PURPOSE_CODE_REQUIRED']);
-  assert.deepEqual(codes(validateEftInput({ ...EFT, purposeCode: '5 8' })), ['EQ_PURPOSE_CODE_INVALID']);
+  assert.deepEqual(validateEftInput({ ...EFT, purposeCode: 'SALA' }), []);
+  assert.deepEqual(validateEftInput({ ...EFT, purposeCode: 'sala' }), []);
+  assert.equal(buildEftCsvRow({ ...EFT, purposeCode: '58' }, CTX)['Purpose Code'], '58');
+  assert.equal(buildEftCsvRow({ ...EFT, purposeCode: 'sala' }, CTX)['Purpose Code'], 'SALA');
+});
+
+test('EFT purpose code rejects empty and malformed codes', () => {
+  for (const empty of ['', '   ']) {
+    assert.deepEqual(codes(validateEftInput({ ...EFT, purposeCode: empty })), ['EQ_PURPOSE_CODE_REQUIRED']);
+  }
+  for (const bad of ['5 8', 'SA1A', 'S', '1234567', 'SALA!', '-58']) {
+    assert.deepEqual(codes(validateEftInput({ ...EFT, purposeCode: bad })), ['EQ_PURPOSE_CODE_INVALID'], bad);
+  }
+  expectThrowsCode(() => buildEftCsvRow({ ...EFT, purposeCode: 'SA1A' }, CTX), 'EQ_PURPOSE_CODE_INVALID');
 });
 
 test('RTGS and SWIFT purpose codes must be alphabetic; any code of that shape is accepted', () => {

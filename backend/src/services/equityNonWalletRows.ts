@@ -50,7 +50,7 @@ export const EQUITY_SWIFT_MIN_USD = 1;
 export const EQUITY_CUSTOMER_REFERENCE_MAX_LENGTH = 35;
 
 /** Purpose code shapes. The bank's full list is not in the repo, so we only check shape. */
-const EFT_PURPOSE_CODE_SHAPE = /^\d{1,6}$/;
+const NUMERIC_PURPOSE_CODE_SHAPE = /^\d{1,6}$/;
 const ALPHA_PURPOSE_CODE_SHAPE = /^[A-Z]{2,10}$/;
 
 /**
@@ -160,7 +160,7 @@ export type EquityWithinBankInput = EquityNonWalletCommonInput;
 export type EquityEftInput = EquityNonWalletCommonInput & {
   /** Bank and branch code as a STRING, e.g. "0401". Never a number. */
   beneficiaryBankCode: string;
-  /** Numeric purpose code, e.g. "58" for salary. */
+  /** Numeric (e.g. "58") or alphabetic (e.g. "SALA") purpose code; temporarily permissive. */
   purposeCode: string;
 };
 
@@ -290,16 +290,25 @@ function validateBic(value: unknown): EquityRowIssue[] {
   return [];
 }
 
-function validatePurposeCode(value: unknown, shape: 'numeric' | 'alpha'): EquityRowIssue[] {
+function validatePurposeCode(value: unknown, shape: 'numeric-or-alpha' | 'alpha'): EquityRowIssue[] {
   const field = 'Purpose Code';
   const v = trimmedString(value);
   if (v === null || v === '') {
     return [issue('EQ_PURPOSE_CODE_REQUIRED', field, 'Purpose code is required')];
   }
-  if (shape === 'numeric') {
-    return EFT_PURPOSE_CODE_SHAPE.test(v)
+  if (shape === 'numeric-or-alpha') {
+    // TEMPORARILY PERMISSIVE for EFT: accept either a numeric code (e.g. 58) or an alphabetic
+    // one (e.g. SALA) until we have Equity's purpose-code workbook. The bank's sample has SALA
+    // on an EFT row, while UAT guidance quotes 58 for salary. Tighten once the workbook is in.
+    return NUMERIC_PURPOSE_CODE_SHAPE.test(v) || ALPHA_PURPOSE_CODE_SHAPE.test(v.toUpperCase())
       ? []
-      : [issue('EQ_PURPOSE_CODE_INVALID', field, 'EFT purpose code must be numeric (e.g. 58)')];
+      : [
+          issue(
+            'EQ_PURPOSE_CODE_INVALID',
+            field,
+            'EFT purpose code must be numeric (e.g. 58) or alphabetic (e.g. SALA)'
+          ),
+        ];
   }
   return ALPHA_PURPOSE_CODE_SHAPE.test(v.toUpperCase())
     ? []
@@ -449,7 +458,7 @@ export function validateEftInput(input: EquityEftInput): EquityRowIssue[] {
   return [
     ...commonIssues(input),
     ...validateBankCode(input.beneficiaryBankCode),
-    ...validatePurposeCode(input.purposeCode, 'numeric'),
+    ...validatePurposeCode(input.purposeCode, 'numeric-or-alpha'),
     ...cur.issues,
     ...validateAmount(input.amount, cur.currency, null),
   ];
@@ -535,7 +544,7 @@ export function buildWithinBankCsvRow(
 }
 
 /**
- * EFT. Same columns as within-bank plus bank/branch code, Purpose Code (numeric) and
+ * EFT. Same columns as within-bank plus bank/branch code, Purpose Code (numeric or alphabetic) and
  * Payment Type EFT; Transaction Type Code is LBT. Purpose Of Payment is blank in the sample.
  */
 export function buildEftCsvRow(
@@ -550,7 +559,7 @@ export function buildEftCsvRow(
     'Beneficiary Account No.': input.beneficiaryAccountNo.trim(),
     'Beneficiary Name': input.beneficiaryName.trim(),
     'Beneficiary Bank Swift Code / Local Bank Code': input.beneficiaryBankCode.trim(),
-    'Purpose Code': input.purposeCode.trim(),
+    'Purpose Code': input.purposeCode.trim().toUpperCase(),
     'Transaction Currency': input.currency.trim().toUpperCase(),
     'Payment Amount': String(input.amount),
     'Payment Type': EQUITY_PAYMENT_TYPE_EFT,
