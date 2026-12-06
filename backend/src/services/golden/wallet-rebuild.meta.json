@@ -1,0 +1,14 @@
+{
+  "portal": {
+    "filename": "TMP224_56010646936_56010646936_MD_23112026_DRAPIUSUG_ALL20261123121530.csv.pgp",
+    "rowCount": 4,
+    "totalAmount": 336500,
+    "sha256": "30f524595ae9aab9dc1ce74b57ef8c41f47321bdaece25a7da05fbd038358a0b"
+  },
+  "payments": {
+    "filename": "TMP224_56010646936_56010646936_MD_24112026_DRAPIUSUG_ALL20261124100509.csv.pgp",
+    "rowCount": 2,
+    "totalAmount": 47000,
+    "sha256": "8263f8983fd10a549ada9710fa25ce4a6c68adc2d4621424797dd7e142097802"
+  }
+}

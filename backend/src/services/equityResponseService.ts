@@ -149,9 +149,13 @@ export const NACK_BATCH_SQL = `UPDATE equity_payment_batches
        updated_at = NOW()
  WHERE id = $1`;
 
-/** payment_line_id is read via to_jsonb so this also works before migration 020 is applied. */
+/**
+ * payment_line_id and payment_method are read via to_jsonb so this also works before migrations
+ * 020 / 021 are applied (the method is then NULL, which means wallet).
+ */
 export const SELECT_TX_SQL = `SELECT bt.id, bt.payment_id, bt.status::text AS status,
-       to_jsonb(bt) ->> 'payment_line_id' AS payment_line_id
+       to_jsonb(bt) ->> 'payment_line_id' AS payment_line_id,
+       to_jsonb(bt) ->> 'payment_method' AS payment_method, bt.customer_reference
   FROM bank_transactions bt
  WHERE bt.batch_id = $1 AND bt.customer_reference = $2
  FOR UPDATE`;
@@ -163,7 +167,8 @@ export const SELECT_TX_SQL = `SELECT bt.id, bt.payment_id, bt.status::text AS st
  * ambiguous by the caller, never guessed.
  */
 export const SELECT_TX_BY_BANK_REFERENCE_SQL = `SELECT bt.id, bt.payment_id, bt.status::text AS status,
-       bt.payment_line_id::text AS payment_line_id, pl.bank_reference
+       bt.payment_line_id::text AS payment_line_id, pl.bank_reference,
+       to_jsonb(bt) ->> 'payment_method' AS payment_method, bt.customer_reference
   FROM bank_transactions bt
   JOIN payment_lines pl ON pl.id = bt.payment_line_id
  WHERE bt.batch_id = $1 AND pl.bank_reference IS NOT NULL
@@ -174,7 +179,8 @@ export const SELECT_TX_BY_BANK_REFERENCE_SQL = `SELECT bt.id, bt.payment_id, bt.
  * Open transactions of a PORTAL batch that a NACK did not name. A NACK rejects the whole file,
  * so none of them was paid. Only used for batches with a portal_batch_id.
  */
-export const OPEN_PORTAL_TX_SQL = `SELECT bt.id, bt.payment_line_id, bt.status::text AS status, pl.bank_reference
+export const OPEN_PORTAL_TX_SQL = `SELECT bt.id, bt.payment_line_id, bt.status::text AS status, pl.bank_reference,
+       to_jsonb(bt) ->> 'payment_method' AS payment_method, bt.customer_reference
   FROM bank_transactions bt
   LEFT JOIN payment_lines pl ON pl.id = bt.payment_line_id
  WHERE bt.batch_id = $1 AND bt.payment_line_id IS NOT NULL AND bt.status::text IN ('pending', 'processing')
@@ -405,8 +411,17 @@ async function recordPortalResult(
   status: 'paid' | 'failed',
   reason: string | null,
   bankTransactionId: string | null,
-  bankReference?: string | null
+  bankReference?: string | null,
+  /**
+   * BANK rows: the verdict is ALWAYS recorded by reference, never by line id. A bank row with no
+   * reference at all throws (the file is rolled back and left for a human) instead of falling
+   * back to the by-line-id function.
+   */
+  requireReference = false
 ): Promise<boolean> {
+  if (requireReference && !bankReference) {
+    throw new Error('a bank payment line has no reference; refusing to record its result by line id');
+  }
   // Matched on bank_reference: let the portal find the line by it. Otherwise (older line, matched
   // on the generated reference) the portal cannot resolve our reference, so use the line id.
   const rows = bankReference
@@ -420,6 +435,36 @@ async function recordPortalResult(
 function portalReason(text: string | undefined, fallback: string): string {
   const t = (text ?? '').replace(/\s+/g, ' ').trim();
   return t ? t.slice(0, MAX_PORTAL_REASON_LENGTH) : fallback;
+}
+
+/**
+ * How a matched transaction is settled with the portal.
+ *  - 'wallet': payment_method is 'wallet', or NULL (a database from before migration 021). The
+ *    existing behaviour, unchanged: by reference when the line has a bank_reference, else by line id.
+ *  - 'bank': payment_method is 'bank' and the row belongs to a portal line. ALWAYS by reference
+ *    (bank_reference, else the customer reference we sent): never by line id.
+ *  - 'review': an unknown method, or a bank row that is not tied to a portal line. Never settled
+ *    here; the caller counts it for a human.
+ */
+function settlementKind(tx: Row): 'wallet' | 'bank' | 'review' {
+  const method = tx.payment_method === null || tx.payment_method === undefined ? 'wallet' : String(tx.payment_method);
+  if (method === 'wallet') return 'wallet';
+  if (method === 'bank' && tx.payment_line_id) return 'bank';
+  return 'review';
+}
+
+/** The reference passed to the portal: the line's bank_reference, or for bank rows the customer reference. */
+function portalReference(tx: Row, kind: 'wallet' | 'bank'): string | null {
+  if (tx.bank_reference) return String(tx.bank_reference);
+  if (kind === 'bank' && tx.customer_reference) return String(tx.customer_reference);
+  return null;
+}
+
+function logReview(tx: Row, batch: BatchRef): void {
+  // Ids only: no account numbers, names or references.
+  console.error(
+    `[equityResponseService] needs review: transaction ${String(tx.id)} (batch ${batch.id}) has an unknown payment method or is not tied to a portal line; left unchanged.`
+  );
 }
 
 async function applyNack(
@@ -446,6 +491,12 @@ async function applyNack(
       effect.needsReview++; // e.g. already completed: the bank contradicts itself
       continue;
     }
+    const kind = settlementKind(tx);
+    if (kind === 'review') {
+      effect.needsReview++;
+      logReview(tx, batch);
+      continue;
+    }
     if (tx.payment_line_id) {
       await recordPortalResult(
         q,
@@ -453,7 +504,8 @@ async function applyNack(
         'failed',
         portalReason(record.errorDescription, PORTAL_NACK_FALLBACK_REASON),
         null,
-        tx.bank_reference ? String(tx.bank_reference) : null
+        portalReference(tx, kind),
+        kind === 'bank'
       );
     }
     await q(FAIL_TX_SQL, [
@@ -469,13 +521,20 @@ async function applyNack(
   // Portal file: the NACK rejects the whole file, so lines it did not name were not paid either.
   if (batch.portalBatchId) {
     for (const open of await q(OPEN_PORTAL_TX_SQL, [batch.id])) {
+      const kind = settlementKind(open);
+      if (kind === 'review') {
+        effect.needsReview++;
+        logReview(open, batch);
+        continue;
+      }
       await recordPortalResult(
         q,
         String(open.payment_line_id),
         'failed',
         PORTAL_NACK_FALLBACK_REASON,
         null,
-        open.bank_reference ? String(open.bank_reference) : null
+        portalReference(open, kind),
+        kind === 'bank'
       );
       await q(FAIL_TX_SQL, [
         open.id,
@@ -522,6 +581,12 @@ async function applyPsr(
         effect.needsReview++; // was failed, now "Success": a human decides
         continue;
       }
+      const kind = settlementKind(tx);
+      if (kind === 'review') {
+        effect.needsReview++; // checked BEFORE the row is completed: nothing is changed
+        logReview(tx, batch);
+        continue;
+      }
       const reference = record.equityTransactionId || record.fileReference;
       await q(COMPLETE_TX_SQL, [tx.id, record.equityTransactionId, record.fileReference, record.paymentType]);
       if (tx.payment_line_id) {
@@ -532,7 +597,8 @@ async function applyPsr(
           'paid',
           null,
           record.equityTransactionId || null,
-          tx.bank_reference ? String(tx.bank_reference) : null
+          portalReference(tx, kind),
+          kind === 'bank'
         );
         effect.success++;
         if (!recorded) {
@@ -560,6 +626,12 @@ async function applyPsr(
         effect.needsReview++; // was completed, now "Failed": a human decides
         continue;
       }
+      const failKind = settlementKind(tx);
+      if (failKind === 'review') {
+        effect.needsReview++;
+        logReview(tx, batch);
+        continue;
+      }
       if (tx.payment_line_id) {
         await recordPortalResult(
           q,
@@ -567,7 +639,8 @@ async function applyPsr(
           'failed',
           portalReason(record.errorDescription, PORTAL_PSR_FALLBACK_REASON),
           null,
-          tx.bank_reference ? String(tx.bank_reference) : null
+          portalReference(tx, failKind),
+          failKind === 'bank'
         );
       }
       await q(FAIL_TX_SQL, [

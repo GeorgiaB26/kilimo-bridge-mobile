@@ -1,0 +1,5 @@
+Transaction Type Code,Debit Account No.,Beneficiary Account No.,Beneficiary Name,Beneficiary Bank Swift Code / Local Bank Code,Purpose Code,Purpose Of Payment,Transaction Currency,Payment Amount,Payment Type,Beneficiary Mobile No,Service Provider,Charge Type,Value Date,Customer Reference No,Deal Reference No
+MW,1003200930075,,Zuberi Mwesigwa,,,,UGX,10000,,0751000001,AIRTELMONEY-UG,OUR,23-11-2026,PB-UG-UGX-20261123-001-001,
+MW,1003200930075,,Amina Nakato,,,,UGX,25000,,0772000002,MTNUG,OUR,23-11-2026,DU2026112312153002,
+MW,1003200930075,,"Okello, Peter ""PJ""",,,,UGX,1500,,0751000003,AIRTELMONEY-UG,OUR,23-11-2026,PB-UG-UGX-20261123-001-003,
+MW,1003200930075,,Grace Atim,,,,UGX,300000,,0701000004,AIRTELMONEY-UG,OUR,23-11-2026,DU2026112312153004,

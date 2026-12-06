@@ -405,9 +405,16 @@ export type PayeeAccountForFileBuild = {
 /**
  * Decrypt a VERIFIED payee account for the payment file builder. Throws if the account does not
  * exist or is not verified. Call only from server-side file building; do not wire to a route.
+ *
+ * `forRebuild` is for regenerating the file of a batch that was ALREADY built: an account that
+ * was verified and has since been retired (an edit retires the old row) is accepted, because the
+ * rebuilt file must be byte-identical to what was built while the account was verified. A
+ * retired account that was never verified, and pending or rejected ones, are still refused.
+ * New batches never pass this option.
  */
 export async function decryptPayeeAccountForFileBuild(
-  accountId: string
+  accountId: string,
+  options: { forRebuild?: boolean } = {}
 ): Promise<PayeeAccountForFileBuild> {
   requireUuid(accountId, 'Bank account id');
   const row = await queryOne<{
@@ -425,14 +432,18 @@ export async function decryptPayeeAccountForFileBuild(
     key_version: number;
     account_last4: string;
     status: PayeeAccountStatus;
+    verified_at: Date | string | null;
   }>(
     `SELECT id, farmer_id, holder_name, bank_name, bank_code, branch, swift_bic, iban_enc,
-            country, currency, account_number_enc, key_version, account_last4, status
+            country, currency, account_number_enc, key_version, account_last4, status, verified_at
        FROM payee_bank_accounts WHERE id = $1`,
     [accountId]
   );
   if (!row) throw new PayeeBankAccountError('PBA_NOT_FOUND', 'Bank account not found');
-  if (row.status !== 'verified') {
+  const usable =
+    row.status === 'verified' ||
+    (options.forRebuild === true && row.status === 'retired' && row.verified_at != null);
+  if (!usable) {
     throw new PayeeBankAccountError('PBA_NOT_VERIFIED', 'Bank account is not verified');
   }
   try {

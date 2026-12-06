@@ -34,6 +34,8 @@ import {
   type EquityGeneratedBatchFile,
   type EquityMwPaymentLine,
 } from './equityCsvGenerator';
+import type { BankSkipReason } from './equityBankPlanner';
+import { rebuildBankBatchFile } from './equityBankRebuild';
 import { encryptPayloadForEquity, loadEquityPublicKeyFromEnv } from './equityPgpService';
 import {
   assertValidZeroAmountOverride,
@@ -125,7 +127,9 @@ export type SkipReason =
   | 'INVALID_AMOUNT'
   | 'INVALID_NAME'
   /** Portal source only: the payment line's own currency is not UGX. */
-  | 'INVALID_CURRENCY';
+  | 'INVALID_CURRENCY'
+  /** Reasons the bank path (equityBankBatchService) reports; the wallet planner never emits them. */
+  | BankSkipReason;
 
 export type SkippedPayment = {
   paymentId: string;
@@ -742,6 +746,13 @@ export async function buildUgandaBatches(params: {
  * contiguous. Line currency is deliberately NOT filtered here: a non-UGX line in a UGX batch is
  * skipped with a counted reason instead of silently ignored.
  *
+ * Wallet only: the batch and EVERY line of it must say payment_method = 'wallet'. A batch that
+ * says anything else (bank, unknown, NULL) or that mixes in one non-wallet line is never built
+ * here; the bank path (equityBankPlanner.ts) sees it instead and refuses or builds it. The
+ * method is read through to_jsonb() so this still works on a database without the column
+ * (the key is then absent and the batch counts as wallet, as before the column existed); once
+ * the column exists a NULL or unknown value is NOT wallet.
+ *
  * Beneficiary name and mobile come from `farmers` (like the payments path), which is also what
  * rebuildBatchFile() reads, so a rebuilt file is byte-identical.
  *
@@ -760,6 +771,13 @@ export const UGANDA_PORTAL_CANDIDATES_SQL = `SELECT pl.id AS line_id, pl.batch_i
         AND pb.currency = 'UGX'
         AND pl.stage = 'payment_approved'
         AND pl.hold_kind IS NULL
+        AND (NOT (to_jsonb(pb) ? 'payment_method') OR to_jsonb(pb) ->> 'payment_method' = 'wallet')
+        AND NOT EXISTS (
+          SELECT 1 FROM payment_lines pm
+           WHERE pm.batch_id = pb.id
+             AND to_jsonb(pm) ? 'payment_method'
+             AND to_jsonb(pm) ->> 'payment_method' IS DISTINCT FROM 'wallet'
+        )
         AND NOT EXISTS (
           SELECT 1 FROM bank_transactions bt
            WHERE bt.payment_line_id = pl.id
@@ -1192,6 +1210,13 @@ type BatchTxRow = {
   farmer_name: string | null;
   /** Portal lines only; null for payments-table rows and for older lines. */
   bank_reference: string | null;
+  /** null before migration 021 (column absent); 'wallet' or 'bank' afterwards. */
+  payment_method: string | null;
+  /** Bank rows only. */
+  currency: string | null;
+  payee_bank_account_id: string | null;
+  bank_code: string | null;
+  account_last4: string | null;
 };
 
 /**
@@ -1221,7 +1246,10 @@ export async function rebuildBatchFile(batchId: string): Promise<RebuiltBatchFil
 
   const txRes = await pool.query<BatchTxRow>(
     `SELECT bt.amount, bt.recipient_phone, bt.customer_reference, f.name AS farmer_name,
-            pl.bank_reference
+            pl.bank_reference,
+            to_jsonb(bt) ->> 'payment_method' AS payment_method, bt.currency,
+            to_jsonb(bt) ->> 'payee_bank_account_id' AS payee_bank_account_id,
+            to_jsonb(bt) ->> 'bank_code' AS bank_code, to_jsonb(bt) ->> 'account_last4' AS account_last4
        FROM bank_transactions bt
        LEFT JOIN farmers f ON f.farmer_id = bt.farmer_id
        LEFT JOIN payment_lines pl ON pl.id = bt.payment_line_id
@@ -1235,6 +1263,21 @@ export async function rebuildBatchFile(batchId: string): Promise<RebuiltBatchFil
       `Equity batch ${batchId} has ${txs.length} transactions but row_count is ${batch.row_count}`
     );
   }
+
+  // The method decides how the file is rebuilt. Wallet (or a database that predates the column)
+  // goes through the unchanged code below. Bank goes to its own rebuild. Anything else, or a mix
+  // of methods in one file, is refused: it must never be rebuilt as wallet.
+  const methods = new Set(txs.map((t) => t.payment_method ?? 'wallet'));
+  const isWalletBatch = methods.size === 0 || (methods.size === 1 && methods.has('wallet'));
+  if (!isWalletBatch) {
+    if (methods.size === 1 && methods.has('bank')) {
+      return rebuildBankBatchFile(batch, txs);
+    }
+    throw new Error(
+      `Equity batch ${batchId}: unknown or mixed payment methods; refusing to rebuild it as a wallet file`
+    );
+  }
+
   if (txs.some((t) => !t.farmer_name)) {
     throw new Error(`Equity batch ${batchId}: a beneficiary name is missing; cannot rebuild`);
   }
