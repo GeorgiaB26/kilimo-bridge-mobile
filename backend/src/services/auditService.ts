@@ -33,7 +33,10 @@ export type AuditAction =
   | 'user.create'
   | 'permission.denied'
   | 'support.ticket_created'
-  | 'support.ticket_resolved';
+  | 'support.ticket_resolved'
+  | 'payee_bank_account.create'
+  | 'payee_bank_account.verify'
+  | 'payee_bank_account.retire';
 
 export type AuditCategory = 'auth' | 'financial' | 'agent' | 'farmer_data' | 'system';
 
@@ -49,9 +52,13 @@ interface AuditEntry {
   success?: boolean;
 }
 
-export async function logAudit(entry: AuditEntry): Promise<string> {
+/** Anything with a pg-style query(); lets a caller write the audit row inside its own transaction. */
+export type AuditDb = { query: (text: string, params?: unknown[]) => Promise<unknown> };
+
+export async function logAudit(entry: AuditEntry, db?: AuditDb): Promise<string> {
   const id = uuidv4();
-  await query(
+  const run = db ? (text: string, params: unknown[]) => db.query(text, params) : query;
+  await run(
     `INSERT INTO audit_logs (
       id, user_id, user_role, action, category, resource_type, resource_id,
       details, ip_address, success, created_at

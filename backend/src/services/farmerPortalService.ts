@@ -1,5 +1,6 @@
 import { query, queryOne } from '../db/database';
 import { isLocationPending } from './farmerService';
+import { stripFarmerSecrets } from './farmerResponse';
 import {
   getFarmerActiveProjectSummaries,
   getFarmerProjectSummaries,
@@ -171,7 +172,7 @@ export async function getFarmerDashboard(farmerId: string) {
 
   const contacts = await getFarmerSupportContacts(farmerId);
 
-  const farmerRecord = farmer as Record<string, unknown> & {
+  const farmerRecord = stripFarmerSecrets(farmer as Record<string, unknown>) as Record<string, unknown> & {
     aggregation_center?: string | null;
     district: string;
     sub_county: string;

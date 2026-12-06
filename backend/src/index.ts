@@ -23,6 +23,7 @@ import authRoutes from './routes/auth';
 import farmerRoutes from './routes/farmer';
 import adminDashboardRoutes from './routes/adminDashboard';
 import bankingRoutes from './routes/banking';
+import payeeBankAccountRoutes from './routes/payeeBankAccounts';
 import agentRoutes from './routes/agents';
 import auditRoutes from './routes/audit';
 import hierarchyAdminRoutes from './routes/hierarchyAdmin';
@@ -167,6 +168,7 @@ function mountApiRoutes(): void {
   app.use('/api/aggregation', aggregationRoutes);
   app.use('/api/aggregation-centres', aggregationCentresRoutes);
   app.use('/api/banking', bankingRoutes);
+  app.use('/api/payee-bank-accounts', payeeBankAccountRoutes);
   app.use('/api/agents', agentRoutes);
   app.use('/api/messages', messagesRoutes);
   app.use('/api/support', supportRoutes);

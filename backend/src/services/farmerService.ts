@@ -5,6 +5,7 @@ import { generateFarmerId } from '../../../shared/src/farmerId';
 import { buildLocationPath, getCountryConfig, getCountryCode, getLevel1Options, getLevel2Options, getLevel3Options } from '../../../shared/src/regional';
 import { validateRegionalLocation } from '../../../shared/src/validation';
 import { encryptField, hashIdNumber, decryptField, isEncrypted } from './encryptionService';
+import { stripFarmerSecrets } from './farmerResponse';
 import { logAudit } from './auditService';
 import { assignAggregationCentre } from './aggregationCentreService';
 import { linkFarmerToUser } from './userService';
@@ -338,13 +339,14 @@ export async function createFarmer(
 }
 
 export async function getFarmerByPhone(phone: string) {
-  return queryOne(
+  const farmer = await queryOne<Record<string, unknown>>(
     `SELECT f.*, mg.name as membership_group_name
      FROM farmers f
      JOIN membership_groups mg ON f.membership_group_id = mg.id
      WHERE f.phone_number = $1`,
     [phone]
   );
+  return farmer ? stripFarmerSecrets(farmer) : null;
 }
 
 export async function getFarmerById(farmerId: string) {
@@ -375,7 +377,7 @@ export async function getFarmerById(farmerId: string) {
     typeof farmer.pending_picture_url === 'string' ? farmer.pending_picture_url : null
   );
 
-  return { ...farmer, picture_url, pending_picture_url, projects };
+  return { ...stripFarmerSecrets(farmer), picture_url, pending_picture_url, projects };
 }
 
 /** Audit + PM review queue entry after agent registers a farmer. */
@@ -543,7 +545,7 @@ export async function listFarmers(opts: {
     pagingSql = ` LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
     paging.push(limit, offset);
   }
-  return query(
+  const rows = await query<Record<string, unknown>>(
     `SELECT ${select}
      ${FARMER_LIST_FROM}
      ${whereSql}
@@ -551,6 +553,8 @@ export async function listFarmers(opts: {
      ${pagingSql}`,
     [...params, ...paging]
   );
+  // `f.*` carries every farmers column; never let bank_account_encrypted reach a response.
+  return rows.map(stripFarmerSecrets);
 }
 
 export async function countFarmers(opts: {

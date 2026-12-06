@@ -22,5 +22,9 @@ services:
         generateValue: true
       - key: ENCRYPTION_KEY
         generateValue: true
+      # Required in production: the API refuses to start without it. Set it by hand in Render
+      # (openssl rand -hex 32); it is never generated here so a blueprint sync cannot replace it.
+      - key: BANK_ACCOUNT_ENCRYPTION_KEY
+        sync: false
       - key: CORS_ORIGINS
         sync: false
