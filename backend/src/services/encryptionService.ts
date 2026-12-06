@@ -6,9 +6,28 @@ const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const SALT_ROUNDS = 12;
 
+/**
+ * Development-only secret used when ENCRYPTION_KEY is unset outside production. It is public
+ * (it lives in the repo), so production must never use it: resolveEncryptionSecret() throws there.
+ */
+export const DEV_ENCRYPTION_KEY_FALLBACK = 'kilimo-bridge-dev-encryption-key-32b!';
+
+/**
+ * The secret behind field encryption. Outside production a missing ENCRYPTION_KEY falls back to
+ * the dev constant, exactly as before. In production a missing or blank key is an error: the
+ * hardcoded fallback is never used. `env` is injectable for tests.
+ */
+export function resolveEncryptionSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const key = env.ENCRYPTION_KEY;
+  if (key && key.trim()) return key;
+  if (env.NODE_ENV === 'production') {
+    throw new Error('ENCRYPTION_KEY is required in production; refusing to use the development fallback');
+  }
+  return DEV_ENCRYPTION_KEY_FALLBACK;
+}
+
 function getEncryptionKey(): Buffer {
-  const key = process.env.ENCRYPTION_KEY || 'kilimo-bridge-dev-encryption-key-32b!';
-  return crypto.createHash('sha256').update(key).digest();
+  return crypto.createHash('sha256').update(resolveEncryptionSecret()).digest();
 }
 
 /** AES-256-GCM encrypt sensitive field (ID numbers, bank accounts). Not reversible without key. */
@@ -56,8 +75,8 @@ function getIdNumberHmacKey(): Buffer {
   if (dedicated) {
     return crypto.createHash('sha256').update(dedicated).digest();
   }
-  const fallback = process.env.ENCRYPTION_KEY || 'kilimo-bridge-dev-encryption-key-32b!';
-  return crypto.createHash('sha256').update(`id-number-hmac-v1:${fallback}`).digest();
+  const secret = resolveEncryptionSecret();
+  return crypto.createHash('sha256').update(`id-number-hmac-v1:${secret}`).digest();
 }
 
 /** Deterministic HMAC-SHA256 of normalized ID — used for duplicate detection only. */
