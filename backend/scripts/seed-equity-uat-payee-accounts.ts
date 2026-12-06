@@ -5,6 +5,7 @@
  *   npx tsx scripts/seed-equity-uat-payee-accounts.ts                       # dry run (default)
  *   npx tsx scripts/seed-equity-uat-payee-accounts.ts --confirm             # writes
  *   npx tsx scripts/seed-equity-uat-payee-accounts.ts --confirm --creator <userId> --verifier <userId>
+ *   npx tsx scripts/seed-equity-uat-payee-accounts.ts --confirm --farmer <farmerId>   # one named farmer
  *   npx tsx scripts/seed-equity-uat-payee-accounts.ts --confirm --i-know-this-is-uat   # NODE_ENV=production
  *
  * THREE accounts are seeded, not four. EFT and RTGS use the same account (9030016855536, Stanbic
@@ -17,11 +18,15 @@
  *   - Refuses to run when NODE_ENV is "production" unless --i-know-this-is-uat is passed.
  *   - Creating and verifying go through createPayeeBankAccount and verifyPayeeBankAccount only, so
  *     encryption, immutability, auditing and the four-eyes rule all apply. No SQL is written
- *     around them. The only SQL here is read-only: picking users and TEST farmers.
+ *     around them. The only SQL here is read-only: picking users and looking up farmers.
  *   - The creator and the verifier must be two different, active users. Pass --creator and
  *     --verifier, or the script picks them (non-farmer, non-agent roles) and says which.
  *   - Payees are existing farmers whose name starts with TEST. If there are none, the script stops
  *     and does not create farmer records.
+ *   - --farmer <farmerId> (or --farmer=<farmerId>) skips the TEST farmer search. The farmer is looked
+ *     up by id (read-only), and ALL THREE accounts are attached to that one farmer. If the id does
+ *     not exist, the script stops and writes nothing. This is the way to use the demo farmer
+ *     John Doe: pass his farmer id. The run header prints the farmer's name and id.
  *   - Idempotent: an identical verified account on the payee is skipped. An identical account that
  *     is still pending is verified rather than created again.
  *   - Account numbers are masked to the last 4 digits in every line of output.
@@ -107,6 +112,8 @@ export type SeedArgs = {
   acknowledgeUat: boolean;
   creator?: string;
   verifier?: string;
+  /** When set, all accounts go to this one farmer and the TEST farmer search is skipped. */
+  farmer?: string;
 };
 
 /** Mask to the last 4 characters. Used for every account number that is printed or logged. */
@@ -126,11 +133,12 @@ export function parseSeedArgs(argv: readonly string[]): SeedArgs {
   let dryRun = false;
 
   const takeValue = (flag: string, inline: string | undefined, next: string | undefined): [string, boolean] => {
+    const noun = flag === '--farmer' ? 'farmer id' : 'user id';
     const value = inline ?? next;
     if (value === undefined || value.startsWith('--') || value.trim() === '') {
-      throw new SeedRefusal(`${flag} needs a user id`);
+      throw new SeedRefusal(`${flag} needs a ${noun}`);
     }
-    if (!UUID_SHAPE.test(value.trim())) throw new SeedRefusal(`${flag} must be a valid user id (UUID)`);
+    if (!UUID_SHAPE.test(value.trim())) throw new SeedRefusal(`${flag} must be a valid ${noun} (UUID)`);
     return [value.trim(), inline === undefined];
   };
 
@@ -143,10 +151,11 @@ export function parseSeedArgs(argv: readonly string[]): SeedArgs {
     if (flag === '--confirm') args.confirm = true;
     else if (flag === '--dry-run') dryRun = true;
     else if (flag === '--i-know-this-is-uat') args.acknowledgeUat = true;
-    else if (flag === '--creator' || flag === '--verifier') {
+    else if (flag === '--creator' || flag === '--verifier' || flag === '--farmer') {
       const [value, usedNext] = takeValue(flag, inline, argv[i + 1]);
       if (flag === '--creator') args.creator = value;
-      else args.verifier = value;
+      else if (flag === '--verifier') args.verifier = value;
+      else args.farmer = value;
       if (usedNext) i += 1;
     } else {
       throw new SeedRefusal(`Unknown option ${flag}`);
@@ -195,6 +204,8 @@ export type SeedDeps = {
   /** Candidate active users to pick from, in a stable order. */
   listPickableUsers(): Promise<SeedUser[]>;
   listTestFarmers(): Promise<SeedFarmer[]>;
+  /** One farmer by id (explicit --farmer), or null if there is no such farmer. */
+  findFarmer(farmerId: string): Promise<SeedFarmer | null>;
   listAccounts(actor: PayeeActor, farmerId: string): Promise<PayeeBankAccountPublic[]>;
   createAccount(actor: PayeeActor, input: Record<string, unknown>): Promise<PayeeBankAccountPublic>;
   verifyAccount(actor: PayeeActor, accountId: string): Promise<PayeeBankAccountPublic>;
@@ -266,14 +277,24 @@ export async function runSeed(args: SeedArgs, deps: SeedDeps): Promise<{ ok: boo
 
   const { creator, verifier } = await resolveUsers(args, deps);
 
-  const farmers = await deps.listTestFarmers();
-  if (farmers.length === 0) {
-    throw new SeedRefusal(
-      'No TEST farmers found (no farmer name starts with TEST). Nothing was written, and no farmer ' +
-        'records are invented. Create or import TEST farmers first.'
-    );
+  let farmers: SeedFarmer[];
+  if (args.farmer) {
+    const farmer = await deps.findFarmer(args.farmer);
+    if (!farmer) {
+      throw new SeedRefusal(`--farmer ${args.farmer} does not match any farmer. Nothing was written.`);
+    }
+    farmers = [farmer];
+    deps.log(`Using farmer: ${farmer.name} (${farmer.farmerId}); all three accounts attach to this farmer`);
+  } else {
+    farmers = await deps.listTestFarmers();
+    if (farmers.length === 0) {
+      throw new SeedRefusal(
+        'No TEST farmers found (no farmer name starts with TEST). Nothing was written, and no farmer ' +
+          'records are invented. Create or import TEST farmers first.'
+      );
+    }
+    deps.log(`TEST farmers available: ${farmers.length}; accounts are spread across them in name order`);
   }
-  deps.log(`TEST farmers available: ${farmers.length}; accounts are spread across them in name order`);
 
   const rows: SeedRow[] = [];
   for (const [index, account] of SEED_ACCOUNTS.entries()) {
@@ -378,6 +399,13 @@ export const realDeps: SeedDeps = {
       `SELECT farmer_id, name FROM farmers WHERE starts_with(name, 'TEST') ORDER BY name, farmer_id LIMIT 20`
     );
     return rows.map((r) => ({ farmerId: r.farmer_id, name: r.name }));
+  },
+  async findFarmer(farmerId) {
+    const rows = await dbQuery<{ farmer_id: string; name: string }>(
+      `SELECT farmer_id, name FROM farmers WHERE farmer_id = $1::uuid`,
+      [farmerId]
+    );
+    return rows[0] ? { farmerId: rows[0].farmer_id, name: rows[0].name } : null;
   },
   listAccounts: (actor, farmerId) => listPayeeBankAccounts(actor, { farmerId }),
   createAccount: (actor, input) => createPayeeBankAccount(actor, input),

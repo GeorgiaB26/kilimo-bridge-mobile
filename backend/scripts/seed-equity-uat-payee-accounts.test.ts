@@ -45,6 +45,19 @@ test('rejects unknown options, missing values, bad ids and --confirm with --dry-
   assert.throws(() => parseSeedArgs(['--confirm', '--dry-run']), /not both/);
 });
 
+test('--farmer parses in spaced and = forms, and combines with the other flags', () => {
+  assert.deepEqual(parseSeedArgs(['--farmer', F1]), { confirm: false, acknowledgeUat: false, farmer: F1 });
+  assert.equal(parseSeedArgs([`--farmer=${F1}`, '--confirm']).farmer, F1);
+  assert.equal(parseSeedArgs(['--creator', U1, '--farmer', F1, '--verifier', U2]).farmer, F1);
+});
+
+test('--farmer rejects a missing value and a bad UUID', () => {
+  assert.throws(() => parseSeedArgs(['--farmer']), /--farmer needs a farmer id/);
+  assert.throws(() => parseSeedArgs(['--farmer', '--confirm']), /--farmer needs a farmer id/);
+  assert.throws(() => parseSeedArgs(['--farmer=']), /--farmer needs a farmer id/);
+  assert.throws(() => parseSeedArgs(['--farmer', 'john-doe']), /--farmer must be a valid farmer id/);
+});
+
 test('rejects the same user as creator and verifier, whatever the case', () => {
   assert.throws(
     () => parseSeedArgs(['--creator', U1, '--verifier', U1.toUpperCase()]),
@@ -114,6 +127,7 @@ function makeDeps(over: Partial<SeedDeps> = {}): { deps: SeedDeps; calls: Calls 
       { userId: U2, role: 'admin' },
     ],
     listTestFarmers: async () => [{ farmerId: F1, name: 'TEST Farmer One' }],
+    findFarmer: async () => null,
     listAccounts: async () => [],
     createAccount: async (_actor, input) => {
       calls.created.push(input);
@@ -288,4 +302,69 @@ test('a failing account is reported with its error, masked, and the run is not o
     assert.ok(row.status.startsWith('FAILED'));
     for (const a of SEED_ACCOUNTS) assert.ok(!row.status.includes(a.accountNumber));
   }
+});
+
+// --- --farmer --------------------------------------------------------------
+
+const F_DEMO = '55555555-5555-4555-8555-555555555555';
+
+test('--farmer attaches all three accounts to that one farmer and never searches for TEST farmers', async () => {
+  const farmersUsed: string[] = [];
+  let searched = false;
+  const base = makeDeps();
+  const deps: SeedDeps = {
+    ...base.deps,
+    listTestFarmers: async () => {
+      searched = true;
+      return [
+        { farmerId: F1, name: 'TEST Farmer One' },
+        { farmerId: U3, name: 'TEST Farmer Two' },
+      ];
+    },
+    findFarmer: async (id) => (id === F_DEMO ? { farmerId: F_DEMO, name: 'John Doe' } : null),
+    createAccount: async (actor, input) => {
+      farmersUsed.push(String(input.farmerId));
+      return base.deps.createAccount(actor, input);
+    },
+  };
+  const result = await runSeed(parseSeedArgs(['--confirm', '--farmer', F_DEMO]), deps);
+  assert.ok(result.ok);
+  assert.equal(searched, false);
+  assert.deepEqual(farmersUsed, [F_DEMO, F_DEMO, F_DEMO]);
+  assert.ok(result.rows.every((r) => r.payeeName === 'John Doe'));
+  assert.ok(base.calls.lines.some((l) => l.includes('John Doe') && l.includes(F_DEMO)));
+});
+
+test('--farmer stops with a clear message and writes nothing when the farmer does not exist', async () => {
+  const { deps, calls } = makeDeps({ findFarmer: async () => null });
+  await assert.rejects(
+    runSeed(parseSeedArgs(['--confirm', '--farmer', F_DEMO]), deps),
+    (err: Error) => err instanceof SeedRefusal && /does not match any farmer/.test(err.message) && err.message.includes(F_DEMO)
+  );
+  assert.equal(calls.created.length, 0);
+  assert.equal(calls.verified.length, 0);
+});
+
+test('without --farmer the TEST farmer behaviour is unchanged (round-robin, findFarmer unused)', async () => {
+  const used: string[] = [];
+  const base = makeDeps();
+  let looked = false;
+  const deps: SeedDeps = {
+    ...base.deps,
+    listTestFarmers: async () => [
+      { farmerId: F1, name: 'TEST A' },
+      { farmerId: U3, name: 'TEST B' },
+    ],
+    findFarmer: async () => {
+      looked = true;
+      return null;
+    },
+    createAccount: async (actor, input) => {
+      used.push(String(input.farmerId));
+      return base.deps.createAccount(actor, input);
+    },
+  };
+  await runSeed(parseSeedArgs(['--confirm']), deps);
+  assert.equal(looked, false);
+  assert.deepEqual(used, [F1, U3, F1]);
 });
