@@ -17,6 +17,7 @@ import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { v4 as uuidv4 } from 'uuid';
 import { splitSqlStatements } from './equityBatchSchema';
+import { accountLast4, computeAccountHmac, encryptPayeeValue } from './payeeBankAccountCrypto';
 
 const MIGRATIONS_DIR = path.resolve(__dirname, '../../migrations');
 
@@ -287,4 +288,228 @@ export async function seedPaymentsFile(
     customerReferences.push(ref);
   }
   return { equityBatchId, filename, uploadName: `${filename}.pgp`, paymentIds, customerReferences, txIds };
+}
+
+// ---------------------------------------------------------------------------
+// Bank payments (additive: nothing above changes, wallet tests never call these)
+// ---------------------------------------------------------------------------
+
+/**
+ * Adds what bank batches need on top of the wallet fixture: the columns Lovable added to the
+ * portal tables (nullable here so a test can also store NULL or an unknown value), the
+ * per-country setting table (bank payments OFF by default, like production), and the REAL
+ * migration 021 (payee_bank_accounts, bank_transactions payment_method / payee columns and the
+ * wallet-vs-bank CHECK).
+ */
+export async function addBankSchema(db: PGlite): Promise<void> {
+  await db.exec(`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+    END $$;
+    ALTER TABLE payment_batches
+      ADD COLUMN payment_method TEXT DEFAULT 'wallet',
+      ADD COLUMN payment_rail TEXT;
+    ALTER TABLE payment_lines
+      ADD COLUMN payment_method TEXT DEFAULT 'wallet',
+      ADD COLUMN payment_rail TEXT,
+      ADD COLUMN payee_bank_account_id UUID;
+    CREATE TABLE bank_release_settings (
+      country TEXT PRIMARY KEY,
+      bank_payments_enabled BOOLEAN NOT NULL DEFAULT FALSE
+    );
+  `);
+  const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, '021_payee_bank_accounts.sql'), 'utf8');
+  for (const statement of splitSqlStatements(sql)) {
+    if (/^(BEGIN|COMMIT)$/i.test(statement.trim())) continue;
+    await db.query(statement);
+  }
+}
+
+export async function resetBankTestDb(db: PGlite): Promise<void> {
+  await resetPortalTestDb(db);
+  await db.exec('TRUNCATE bank_release_settings, payee_bank_accounts CASCADE');
+}
+
+export async function setBankPaymentsEnabled(db: PGlite, enabled: boolean, country = 'Uganda'): Promise<void> {
+  await db.query(
+    `INSERT INTO bank_release_settings (country, bank_payments_enabled) VALUES ($1, $2)
+     ON CONFLICT (country) DO UPDATE SET bank_payments_enabled = EXCLUDED.bank_payments_enabled`,
+    [country, enabled]
+  );
+}
+
+export type SeededPayee = {
+  id: string;
+  farmerId: string | null;
+  accountNumber: string;
+  last4: string;
+  holderName: string;
+};
+
+let payeeSeq = 0;
+
+/**
+ * A payee account with REAL ciphertext (needs BANK_ACCOUNT_ENCRYPTION_KEY in the environment).
+ * 'retired' = verified, then retired (an edit); 'retired_unverified' = retired before any verifier.
+ */
+export async function seedPayeeAccount(
+  db: PGlite,
+  opts: {
+    status?: 'pending' | 'verified' | 'rejected' | 'retired' | 'retired_unverified';
+    holderName?: string;
+    bankName?: string;
+    bankCode?: string | null;
+    swiftBic?: string | null;
+    currency?: string;
+    accountNumber?: string;
+    farmerId?: string | null;
+  } = {}
+): Promise<SeededPayee> {
+  const n = ++payeeSeq;
+  const id = uuidv4();
+  const creator = uuidv4();
+  const verifier = uuidv4();
+  await db.query('INSERT INTO users (user_id) VALUES ($1), ($2)', [creator, verifier]);
+  const accountNumber = opts.accountNumber ?? `0100${String(n).padStart(9, '0')}`;
+  const holderName = opts.holderName ?? `Holder Number${n}`;
+  const status = opts.status ?? 'verified';
+  const farmerId = opts.farmerId === undefined ? uuidv4() : opts.farmerId;
+  if (farmerId) {
+    await db.query(
+      `INSERT INTO farmers (farmer_id, name, phone_number, country) VALUES ($1, $2, $3, 'Uganda')
+       ON CONFLICT (farmer_id) DO NOTHING`,
+      [farmerId, holderName, `0751${String(n).padStart(6, '0')}`]
+    );
+  }
+  await db.query(
+    `INSERT INTO payee_bank_accounts
+       (id, farmer_id, holder_name, bank_name, bank_code, swift_bic, country, currency,
+        account_number_enc, key_version, account_last4, account_hmac, status, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, 'UG', $7, $8, 1, $9, $10, 'pending', $11)`,
+    [
+      id,
+      farmerId,
+      holderName,
+      opts.bankName ?? 'Test Bank',
+      opts.bankCode === undefined ? '0401' : opts.bankCode,
+      opts.swiftBic === undefined ? null : opts.swiftBic,
+      opts.currency ?? 'UGX',
+      encryptPayeeValue(accountNumber, id, 'account_number'),
+      accountLast4(accountNumber),
+      computeAccountHmac(accountNumber),
+      creator,
+    ]
+  );
+  if (status === 'verified' || status === 'retired') {
+    await db.query(
+      `UPDATE payee_bank_accounts SET status = 'verified', verified_by = $2, verified_at = now() WHERE id = $1`,
+      [id, verifier]
+    );
+  } else if (status === 'rejected') {
+    await db.query(
+      `UPDATE payee_bank_accounts SET status = 'rejected', verified_by = $2, verified_at = now() WHERE id = $1`,
+      [id, verifier]
+    );
+  }
+  if (status === 'retired' || status === 'retired_unverified') {
+    await db.query(`UPDATE payee_bank_accounts SET status = 'retired', retired_at = now() WHERE id = $1`, [id]);
+  }
+  return { id, farmerId, accountNumber, last4: accountLast4(accountNumber), holderName };
+}
+
+export type SeededBankFile = SeededPortalFile & { payeeIds: string[]; accountNumbers: string[] };
+
+/**
+ * One bank portal batch (payment_method 'bank', the given rail and currency) with `lines` lines
+ * and ONE generated file holding them, as the bank builder leaves things: file 'generated',
+ * transactions 'pending', payment_method 'bank', recipient_phone NULL. bank_reference doubles as
+ * the Customer Reference No.
+ */
+export async function seedBankFile(
+  db: PGlite,
+  lines: number,
+  opts: {
+    rail?: string;
+    currency?: string;
+    txStatus?: string;
+    bankReferences?: string[];
+    bankCode?: string | null;
+    swiftBic?: string | null;
+  } = {}
+): Promise<SeededBankFile> {
+  const n = ++seq;
+  const rail = opts.rail ?? 'eft';
+  const currency = opts.currency ?? 'UGX';
+  const portalBatchId = uuidv4();
+  await db.query(
+    `INSERT INTO payment_batches (id, batch_ref, status, country, currency, released_at, send_error, payment_method, payment_rail)
+     VALUES ($1, $2, 'approved', 'Uganda', $3, now(), NULL, 'bank', $4)`,
+    [portalBatchId, `PB-BANK-${n}`, currency, rail]
+  );
+  const equityBatchId = uuidv4();
+  const filename = `TMP224_56010646936_MD_17092026_DRAPIUSUG_ALL2026091714${String(n).padStart(4, '0')}.csv`;
+  await db.query(
+    `INSERT INTO equity_payment_batches
+       (id, customer_id, template_id, entity_code, filename, sequence_no, value_date,
+        debit_account_no, status, row_count, portal_batch_id)
+     VALUES ($1, '56010646936', 'TMP224', 'DRAPIUSUG', $2, $3, '2026-09-17', '1003200930075',
+             'generated', $4, $5)`,
+    [equityBatchId, filename, n, lines, portalBatchId]
+  );
+  const lineIds: string[] = [];
+  const txIds: string[] = [];
+  const customerReferences: string[] = [];
+  const payeeIds: string[] = [];
+  const accountNumbers: string[] = [];
+  for (let i = 0; i < lines; i++) {
+    const payee = await seedPayeeAccount(db, {
+      currency,
+      bankCode: rail === 'swift' || rail === 'within_bank' ? null : (opts.bankCode ?? '0401'),
+      swiftBic: rail === 'swift' ? (opts.swiftBic ?? 'CITITZTZXXX') : null,
+    });
+    const ref = opts.bankReferences?.[i] ?? `PB-UG-${currency}-20260917-${String(n).padStart(3, '0')}-${String(i + 1).padStart(3, '0')}`;
+    const lineId = uuidv4();
+    await db.query(
+      `INSERT INTO payment_lines
+         (id, batch_id, farmer_id, amount, currency, country, stage, bank_reference,
+          payment_method, payment_rail, payee_bank_account_id)
+       VALUES ($1, $2, $3, 10000, $4, 'Uganda', 'payment_approved', $5, 'bank', $6, $7)`,
+      [lineId, portalBatchId, payee.farmerId, currency, ref, rail, payee.id]
+    );
+    const txId = uuidv4();
+    await db.query(
+      `INSERT INTO bank_transactions
+         (id, payment_line_id, amount, currency, recipient_phone, status, batch_id, customer_reference,
+          channel, payment_method, payee_bank_account_id, bank_code, account_last4)
+       VALUES ($1, $2, 10000, $3, NULL, $4, $5, $6, 'sftp_file', 'bank', $7, $8, $9)`,
+      [
+        txId,
+        lineId,
+        currency,
+        opts.txStatus ?? 'pending',
+        equityBatchId,
+        ref,
+        payee.id,
+        rail === 'within_bank' ? null : rail === 'swift' ? (opts.swiftBic ?? 'CITITZTZXXX') : (opts.bankCode ?? '0401'),
+        payee.last4,
+      ]
+    );
+    lineIds.push(lineId);
+    txIds.push(txId);
+    customerReferences.push(ref);
+    payeeIds.push(payee.id);
+    accountNumbers.push(payee.accountNumber);
+  }
+  return {
+    equityBatchId,
+    portalBatchId,
+    filename,
+    uploadName: `${filename}.pgp`,
+    customerReferences,
+    lineIds,
+    txIds,
+    payeeIds,
+    accountNumbers,
+  };
 }

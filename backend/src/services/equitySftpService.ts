@@ -34,6 +34,8 @@ import {
   type BuiltUgandaBatch,
   type BuildUgandaBatchesResult,
 } from './equityBatchService';
+import { buildUgandaPortalAndBankBatches } from './equityBankBatchService';
+import { isBankPaymentsEnabled } from './equityBankGate';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -403,6 +405,8 @@ export const PORTAL_SEND_ERROR_UPLOAD_FAILED =
   'Upload to the bank failed. The lines will be sent again in the next cycle.';
 export const PORTAL_SEND_ERROR_UPLOAD_UNCERTAIN =
   'Upload status unclear. Check the Equity folders before retrying.';
+export const PORTAL_SEND_ERROR_BANK_DISABLED =
+  'Bank payments are switched off for this country. The lines will be sent once they are switched on.';
 
 /**
  * Which source a file was built from. The columns are read through to_jsonb() so this also works
@@ -410,7 +414,8 @@ export const PORTAL_SEND_ERROR_UPLOAD_UNCERTAIN =
  */
 export const PORTAL_BATCH_LINES_SQL = `SELECT bt.id,
        to_jsonb(bt) ->> 'payment_line_id' AS payment_line_id,
-       to_jsonb(eb) ->> 'portal_batch_id' AS portal_batch_id
+       to_jsonb(eb) ->> 'portal_batch_id' AS portal_batch_id,
+       to_jsonb(bt) ->> 'payment_method' AS payment_method
   FROM bank_transactions bt
   JOIN equity_payment_batches eb ON eb.id = bt.batch_id
  WHERE bt.batch_id = $1`;
@@ -472,7 +477,12 @@ UPDATE payment_batches
  WHERE id = $4::uuid
    AND EXISTS (SELECT 1 FROM ub)`;
 
-type PortalInfo = { portalBatchId: string; lineIds: string[] };
+type PortalInfo = {
+  portalBatchId: string;
+  lineIds: string[];
+  /** 'bank' files are only uploaded while bank payments are enabled. */
+  method: 'wallet' | 'bank';
+};
 
 // ---------------------------------------------------------------------------
 // Send
@@ -578,8 +588,20 @@ export async function sendBuiltBatches(
     if (!e.batch.batchId) return (e.portal = null);
     try {
       const rows = (await run(PORTAL_BATCH_LINES_SQL, [e.batch.batchId])) ?? [];
+      // Method of the file: every transaction must say 'wallet' (or nothing, on a database that
+      // predates the column) or every one must say 'bank'. Anything else is not guessed.
+      const methods = new Set(
+        rows.map((r) => (r.payment_method === null || r.payment_method === undefined ? 'wallet' : String(r.payment_method)))
+      );
+      if (methods.size > 1 || [...methods].some((m) => m !== 'wallet' && m !== 'bank')) {
+        throw new Error('bank transactions of this file do not agree on a known payment method');
+      }
+      const method: 'wallet' | 'bank' = methods.has('bank') ? 'bank' : 'wallet';
       const lineRows = rows.filter((r) => r.payment_line_id);
-      if (lineRows.length === 0) return (e.portal = null);
+      if (lineRows.length === 0) {
+        if (method === 'bank') throw new Error('a bank file must come from portal payment lines');
+        return (e.portal = null);
+      }
       const portalBatchIds = new Set(lineRows.map((r) => String(r.portal_batch_id ?? '')));
       if (lineRows.length !== rows.length || portalBatchIds.size !== 1 || portalBatchIds.has('')) {
         throw new Error('bank transactions of this file do not agree on their portal source');
@@ -587,6 +609,7 @@ export async function sendBuiltBatches(
       return (e.portal = {
         portalBatchId: [...portalBatchIds][0],
         lineIds: [...new Set(lineRows.map((r) => String(r.payment_line_id)))],
+        method,
       });
     } catch (err) {
       console.error(
@@ -597,7 +620,11 @@ export async function sendBuiltBatches(
   }
 
   /** Certain the file is not on the server: release the payments. */
-  async function markFailed(e: Entry, reason: string): Promise<void> {
+  async function markFailed(
+    e: Entry,
+    reason: string,
+    portalMessage: string = PORTAL_SEND_ERROR_UPLOAD_FAILED
+  ): Promise<void> {
     const message = describeError(reason, secret);
     let recorded = false;
     let dbError: string | undefined;
@@ -608,7 +635,7 @@ export async function sendBuiltBatches(
           await run(MARK_PORTAL_BATCH_FAILED_SQL, [
             e.batch.batchId,
             message,
-            PORTAL_SEND_ERROR_UPLOAD_FAILED,
+            portalMessage,
             portal.portalBatchId,
           ]);
         } else {
@@ -739,8 +766,21 @@ export async function sendBuiltBatches(
 
       // Read-only. If we cannot tell where the file came from we must not upload it: we could
       // not record the outcome correctly afterwards.
-      if ((await portalOf(entry)) === 'unknown') {
+      const source = await portalOf(entry);
+      if (source === 'unknown') {
         await markFailed(entry, 'Not uploaded: the source of this batch could not be determined');
+        continue;
+      }
+
+      // A bank file is only uploaded while bank payments are enabled for the country, checked
+      // now (not just when it was built). Off or unreadable => nothing is sent and the payments
+      // are released again; wallet files never reach this check.
+      if (source && source.method === 'bank' && !(await isBankPaymentsEnabled(run))) {
+        await markFailed(
+          entry,
+          'Not uploaded: bank payments are not enabled',
+          PORTAL_SEND_ERROR_BANK_DISABLED
+        );
         continue;
       }
 
@@ -880,7 +920,7 @@ export async function runEquityPortalBatchCycle(
   return runCycle(
     params,
     deps,
-    deps.buildPortal ?? buildUgandaPortalBatches,
+    deps.buildPortal ?? buildUgandaPortalAndBankBatches,
     env.EQUITY_AUTO_SEND_ENABLED === 'true'
   );
 }
