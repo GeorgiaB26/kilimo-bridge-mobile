@@ -22,6 +22,7 @@ import {
   buildUgandaPortalAndBankBatches,
 } from './equityBankBatchService';
 import { BANK_PAYMENTS_ENABLED_SQL, isBankPaymentsEnabled } from './equityBankGate';
+import { UGANDA_BANK_CANDIDATES_SQL } from './equityBankPlanner';
 import { buildUgandaPortalBatches, rebuildBatchFile, type BuiltUgandaBatch } from './equityBatchService';
 import { decryptPayeeAccountForFileBuild } from './payeeBankAccountService';
 import {
@@ -252,6 +253,100 @@ async function captureConsole<T>(fn: () => Promise<T>): Promise<{ result: T; log
     Object.assign(console, saved);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Re-sending a bank-rejected line after it is re-signed into a NEW portal batch
+// ---------------------------------------------------------------------------
+
+/** A generated file batch (equity_payment_batches row) built from the given portal batch. */
+async function seedFileBatch(portalBatchId: string | null): Promise<string> {
+  const n = ++seq;
+  const id = uuidv4();
+  await db.query(
+    `INSERT INTO equity_payment_batches
+       (id, customer_id, template_id, entity_code, filename, sequence_no, value_date,
+        debit_account_no, status, row_count, portal_batch_id)
+     VALUES ($1, '56010646936', 'TMP224', 'DRAPIUSUG', $2, $3, '2026-12-09', '1003200930075',
+             'rejected', 1, $4)`,
+    [id, `REBATCH_BANK_TEST_${n}.csv`, 9000 + n, portalBatchId]
+  );
+  return id;
+}
+
+async function seedLineTx(
+  line: SeededLine,
+  status: 'pending' | 'processing' | 'completed' | 'failed',
+  extra: { errorCode?: string | null; fileBatchId?: string | null; channel?: string } = {}
+): Promise<void> {
+  await db.query(
+    `INSERT INTO bank_transactions
+       (payment_line_id, amount, currency, recipient_phone, status, batch_id, channel,
+        equity_error_code, payment_method, payee_bank_account_id)
+     VALUES ($1, 25000, 'UGX', NULL, $2, $3, $4, $5, 'bank', $6)`,
+    [
+      line.id,
+      status,
+      extra.fileBatchId ?? null,
+      extra.channel ?? 'sftp_file',
+      extra.errorCode ?? null,
+      line.payee?.id ?? null,
+    ]
+  );
+}
+
+/** Candidate line ids, optionally limited to the lines of one portal batch. */
+async function selectedBankLineIds(portalBatchId: string): Promise<string[]> {
+  const res = await db.query<{ line_id: string; portal_batch_id: string }>(UGANDA_BANK_CANDIDATES_SQL, [
+    ['pending', 'processing', 'completed'],
+  ]);
+  return res.rows
+    .filter((r) => r.portal_batch_id === portalBatchId)
+    .map((r) => r.line_id)
+    .sort();
+}
+
+test('rebatch: a bank-rejected line is selected again in a NEW portal batch, and stays excluded in the batch that was rejected', async () => {
+  process.env.BANK_ACCOUNT_ENCRYPTION_KEY = ACCOUNT_KEY;
+  const old = await seedBankBatch({ lines: [{}] });
+  const fresh = await seedBankBatch({ lines: [{}, {}, {}, {}, {}, {}] });
+  const fileOld = await seedFileBatch(old.portalBatchId);
+  const fileFresh = await seedFileBatch(fresh.portalBatchId);
+  const [resigned, rejectedTwice, rejectedHere, unlinked, uploadFailed, noPortalLink] = fresh.lines;
+
+  // (a) rejected in the old batch, now in the fresh one: selected
+  await seedLineTx(resigned, 'failed', { errorCode: 'VERFAL', fileBatchId: fileOld });
+  // rejected in the old batch, re-sent and rejected again in the fresh one: excluded
+  await seedLineTx(rejectedTwice, 'failed', { errorCode: 'VERFAL', fileBatchId: fileOld });
+  await seedLineTx(rejectedTwice, 'failed', { errorCode: 'VERFAL', fileBatchId: fileFresh });
+  // (b) rejected in the batch it is still in: excluded
+  await seedLineTx(rejectedHere, 'failed', { errorCode: 'VERFAL', fileBatchId: fileFresh });
+  // (c) rejected with no batch link: excluded (fail closed)
+  await seedLineTx(unlinked, 'failed', { errorCode: 'VERFAL', fileBatchId: null });
+  // (c2) rejected, and the file batch exists but has no portal link (old payments path): excluded
+  await seedLineTx(noPortalLink, 'failed', { errorCode: 'VERFAL', fileBatchId: await seedFileBatch(null) });
+  // our own upload failure never blocked
+  await seedLineTx(uploadFailed, 'failed', { errorCode: 'UPLOAD_FAILED', fileBatchId: fileFresh });
+
+  assert.deepEqual(await selectedBankLineIds(fresh.portalBatchId), [resigned.id, uploadFailed.id].sort());
+});
+
+test('rebatch: a live transaction still blocks a bank line, whatever its rejection history', async () => {
+  process.env.BANK_ACCOUNT_ENCRYPTION_KEY = ACCOUNT_KEY;
+  const old = await seedBankBatch({ lines: [{}] });
+  const fresh = await seedBankBatch({ lines: [{}, {}, {}, {}, {}] });
+  const fileOld = await seedFileBatch(old.portalBatchId);
+  const fileFresh = await seedFileBatch(fresh.portalBatchId);
+  const [control, pending, processing, completed, resentLive] = fresh.lines;
+
+  // (d)
+  await seedLineTx(pending, 'pending', { fileBatchId: fileFresh });
+  await seedLineTx(processing, 'processing', { fileBatchId: fileFresh });
+  await seedLineTx(completed, 'completed', { fileBatchId: fileFresh });
+  await seedLineTx(resentLive, 'failed', { errorCode: 'VERFAL', fileBatchId: fileOld });
+  await seedLineTx(resentLive, 'pending', { fileBatchId: fileFresh });
+
+  assert.deepEqual(await selectedBankLineIds(fresh.portalBatchId), [control.id]);
+});
 
 // ---------------------------------------------------------------------------
 // The safety switch

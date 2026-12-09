@@ -337,6 +337,12 @@ test('sql: the bank query reads only non-secret payee columns and decrypts nothi
   assert.doesNotMatch(UGANDA_BANK_CANDIDATES_SQL, /decrypt|pgp_sym|crypt\(/i);
   assert.match(UGANDA_BANK_CANDIDATES_SQL, /LEFT JOIN payee_bank_accounts/);
   assert.match(UGANDA_BANK_CANDIDATES_SQL, /FOR UPDATE OF pl SKIP LOCKED/);
+  // A bank rejection only blocks while the line is still in the rejected portal batch.
+  const flat = UGANDA_BANK_CANDIDATES_SQL.replace(/\s+/g, ' ');
+  assert.match(
+    flat,
+    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.portal_batch_id IS NULL OR epb\.portal_batch_id = pl\.batch_id\)/
+  );
   for (const col of ['holder_name', 'bank_code', 'swift_bic', 'currency', 'key_version', 'status']) {
     assert.match(UGANDA_BANK_CANDIDATES_SQL, new RegExp(`pba\\.${col}`));
   }

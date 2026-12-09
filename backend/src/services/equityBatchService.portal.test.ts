@@ -241,13 +241,28 @@ async function seedLine(batchId: string, opts: LineOpts = {}): Promise<SeededLin
 async function seedBankTx(
   lineId: string,
   status: 'pending' | 'processing' | 'completed' | 'failed',
-  extra: { channel?: string; errorCode?: string | null } = {}
+  extra: { channel?: string; errorCode?: string | null; batchId?: string | null } = {}
 ): Promise<void> {
   await db.query(
-    `INSERT INTO bank_transactions (payment_line_id, amount, currency, recipient_phone, status, channel, equity_error_code)
-     VALUES ($1, 10000, 'UGX', '0751000000', $2, $3, $4)`,
-    [lineId, status, extra.channel ?? 'sftp_file', extra.errorCode ?? null]
+    `INSERT INTO bank_transactions (payment_line_id, amount, currency, recipient_phone, status, channel, equity_error_code, batch_id)
+     VALUES ($1, 10000, 'UGX', '0751000000', $2, $3, $4, $5)`,
+    [lineId, status, extra.channel ?? 'sftp_file', extra.errorCode ?? null, extra.batchId ?? null]
   );
+}
+
+/** A generated file batch (equity_payment_batches row) built from the given portal batch. */
+async function seedFileBatch(portalBatchId: string | null): Promise<string> {
+  const n = ++seq;
+  const id = uuidv4();
+  await db.query(
+    `INSERT INTO equity_payment_batches
+       (id, customer_id, template_id, entity_code, filename, sequence_no, value_date,
+        debit_account_no, status, row_count, portal_batch_id)
+     VALUES ($1, '56010646936', 'TMP224', 'DRAPIUSUG', $2, $3, '2026-12-09', '1003200930075',
+             'rejected', 1, $4)`,
+    [id, `REBATCH_TEST_${n}.csv`, n, portalBatchId]
+  );
+  return id;
 }
 
 async function count(table: string): Promise<number> {
@@ -368,6 +383,78 @@ test('portal: running again does not pick lines that already have a live bank tr
   assert.equal(await count('equity_payment_batches'), 1);
 });
 
+const LIVE_STATUSES = ['pending', 'processing', 'completed'];
+
+async function selectedLineIds(): Promise<string[]> {
+  const res = await db.query<{ line_id: string }>(UGANDA_PORTAL_CANDIDATES_SQL, [LIVE_STATUSES]);
+  return res.rows.map((r) => r.line_id).sort();
+}
+
+test('portal: a bank-rejected line is sent again once it sits in a NEW portal batch, and not before', async () => {
+  const batchA = await seedBatch();
+  const batchB = await seedBatch();
+  const fileA = await seedFileBatch(batchA);
+  const fileB = await seedFileBatch(batchB);
+
+  // (a) rejected in batch A, re-signed into batch B: selected.
+  const resigned = await seedLine(batchB);
+  await seedBankTx(resigned.id, 'failed', { errorCode: 'VERFAL', batchId: fileA });
+
+  // Rejected in A, re-sent in B and rejected again in B (still in B): excluded again.
+  const rejectedTwice = await seedLine(batchB);
+  await seedBankTx(rejectedTwice.id, 'failed', { errorCode: 'VERFAL', batchId: fileA });
+  await seedBankTx(rejectedTwice.id, 'failed', { errorCode: 'VERFAL', batchId: fileB });
+
+  // (b) rejected in the batch it is still in: excluded.
+  const rejectedHere = await seedLine(batchB);
+  await seedBankTx(rejectedHere.id, 'failed', { errorCode: 'VERFAL', batchId: fileB });
+
+  // (c) rejected, but the row has no batch link: excluded (fail closed).
+  const unlinked = await seedLine(batchB);
+  await seedBankTx(unlinked.id, 'failed', { errorCode: 'VERFAL', batchId: null });
+
+  // A rejected row whose file batch exists but has no portal link (e.g. the old payments path):
+  // excluded (fail closed).
+  const fileNoLink = await seedFileBatch(null);
+  const noPortalLink = await seedLine(batchB);
+  await seedBankTx(noPortalLink.id, 'failed', { errorCode: 'VERFAL', batchId: fileNoLink });
+
+  // Our own upload failure never blocked, in any batch.
+  const uploadFailed = await seedLine(batchB);
+  await seedBankTx(uploadFailed.id, 'failed', { errorCode: 'UPLOAD_FAILED', batchId: fileB });
+
+  assert.deepEqual(
+    await selectedLineIds(),
+    [resigned.id, uploadFailed.id].sort()
+  );
+});
+
+test('portal: a live transaction still blocks a line, whatever its history and channel', async () => {
+  const batchA = await seedBatch();
+  const batchB = await seedBatch();
+  const fileA = await seedFileBatch(batchA);
+  const fileB = await seedFileBatch(batchB);
+
+  const control = await seedLine(batchB); // nothing at all: selected
+  // (d) a live row in the current batch
+  const pending = await seedLine(batchB);
+  await seedBankTx(pending.id, 'pending', { batchId: fileB });
+  const processing = await seedLine(batchB);
+  await seedBankTx(processing.id, 'processing', { batchId: fileB });
+  const completed = await seedLine(batchB);
+  await seedBankTx(completed.id, 'completed', { batchId: fileB });
+  // Rejected in A, re-signed into B and already re-sent (live): the old rejection no longer
+  // blocks, but the live row does.
+  const resentLive = await seedLine(batchB);
+  await seedBankTx(resentLive.id, 'failed', { errorCode: 'VERFAL', batchId: fileA });
+  await seedBankTx(resentLive.id, 'pending', { batchId: fileB });
+  // A live row with no batch link blocks too.
+  const liveUnlinked = await seedLine(batchB);
+  await seedBankTx(liveUnlinked.id, 'completed', { batchId: null, channel: 'h2h_api' });
+
+  assert.deepEqual(await selectedLineIds(), [control.id]);
+});
+
 test('portal: candidate SQL states every selection rule and only locks payment_lines', () => {
   const sql = UGANDA_PORTAL_CANDIDATES_SQL.replace(/\s+/g, ' ');
   assert.match(sql, /pb\.released_at IS NOT NULL/);
@@ -379,7 +466,7 @@ test('portal: candidate SQL states every selection rule and only locks payment_l
   assert.match(sql, /bt\.payment_line_id = pl\.id AND bt\.status::text = ANY\(\$1::text\[\]\)/);
   assert.match(
     sql,
-    /bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED'/
+    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.portal_batch_id IS NULL OR epb\.portal_batch_id = pl\.batch_id\)/
   );
   assert.match(sql, /FOR UPDATE OF pl SKIP LOCKED/);
   assert.doesNotMatch(sql, /\b(UPDATE\s+payment_|INSERT|DELETE)\b/i);

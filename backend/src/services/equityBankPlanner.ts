@@ -133,7 +133,12 @@ export function bankMaxTotalsFromEnv(
  * with a reason instead of vanishing. Only non-secret columns are read: the account number
  * ciphertext is never selected here and nothing is decrypted in SQL.
  *
- * Same live-transaction and bank-rejection exclusions as the wallet query. Only locks the lines
+ * Same live-transaction and bank-rejection exclusions as the wallet query. A bank rejection (a
+ * failed sftp_file row with any error code but our own UPLOAD_FAILED) blocks the line unless the
+ * rejected file is positively linked to a DIFFERENT portal batch: when Accounts re-signs a
+ * rejected line the portal puts it in a NEW payment batch, and then it may be sent again. No
+ * file batch row, a file batch with no portal link (e.g. built by the old payments path) and the
+ * same portal batch all still block (fail closed). Only locks the lines
  * (`FOR UPDATE OF pl SKIP LOCKED`); nothing here writes to payment_lines or payment_batches.
  */
 export const UGANDA_BANK_CANDIDATES_SQL = `SELECT pl.id AS line_id, pl.batch_id AS portal_batch_id, pl.farmer_id,
@@ -166,10 +171,12 @@ export const UGANDA_BANK_CANDIDATES_SQL = `SELECT pl.id AS line_id, pl.batch_id 
         )
         AND NOT EXISTS (
           SELECT 1 FROM bank_transactions bf
+           LEFT JOIN equity_payment_batches epb ON epb.id = bf.batch_id
            WHERE bf.payment_line_id = pl.id
              AND bf.channel = 'sftp_file'
              AND bf.status::text = 'failed'
              AND bf.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED'
+             AND (epb.portal_batch_id IS NULL OR epb.portal_batch_id = pl.batch_id)
         )
       ORDER BY pb.released_at ASC, pb.id ASC, pl.created_at ASC, pl.id ASC
       FOR UPDATE OF pl SKIP LOCKED`;
