@@ -742,8 +742,12 @@ export async function buildUgandaBatches(params: {
  *
  * Same exclusions as the payments query: no live bank transaction on any channel, and no
  * sftp_file transaction the BANK rejected (status 'failed', any error code but our own
- * 'UPLOAD_FAILED'). Ordered by release time, then portal batch, so each portal batch's lines are
- * contiguous. Line currency is deliberately NOT filtered here: a non-UGX line in a UGX batch is
+ * 'UPLOAD_FAILED'). The bank-rejection exclusion only applies while the line is still in the
+ * portal batch that was rejected: when Accounts re-signs a rejected line the portal moves it
+ * into a NEW payment batch, and the old rejection must not block it for ever. The rejected
+ * transaction is tied to its portal batch through equity_payment_batches.portal_batch_id; a
+ * rejected row with no batch link still blocks (fail closed). Ordered by release time, then
+ * portal batch, so each portal batch's lines are contiguous. Line currency is deliberately NOT filtered here: a non-UGX line in a UGX batch is
  * skipped with a counted reason instead of silently ignored.
  *
  * Wallet only: the batch and EVERY line of it must say payment_method = 'wallet'. A batch that
@@ -785,10 +789,12 @@ export const UGANDA_PORTAL_CANDIDATES_SQL = `SELECT pl.id AS line_id, pl.batch_i
         )
         AND NOT EXISTS (
           SELECT 1 FROM bank_transactions bf
+           LEFT JOIN equity_payment_batches epb ON epb.id = bf.batch_id
            WHERE bf.payment_line_id = pl.id
              AND bf.channel = 'sftp_file'
              AND bf.status::text = 'failed'
              AND bf.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED'
+             AND (epb.id IS NULL OR epb.portal_batch_id IS NOT DISTINCT FROM pl.batch_id)
         )
       ORDER BY pb.released_at ASC, pb.id ASC, pl.created_at ASC, pl.id ASC
       FOR UPDATE OF pl SKIP LOCKED`;
