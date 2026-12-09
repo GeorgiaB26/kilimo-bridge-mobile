@@ -413,6 +413,12 @@ test('portal: a bank-rejected line is sent again once it sits in a NEW portal ba
   const unlinked = await seedLine(batchB);
   await seedBankTx(unlinked.id, 'failed', { errorCode: 'VERFAL', batchId: null });
 
+  // A rejected row whose file batch exists but has no portal link (e.g. the old payments path):
+  // excluded (fail closed).
+  const fileNoLink = await seedFileBatch(null);
+  const noPortalLink = await seedLine(batchB);
+  await seedBankTx(noPortalLink.id, 'failed', { errorCode: 'VERFAL', batchId: fileNoLink });
+
   // Our own upload failure never blocked, in any batch.
   const uploadFailed = await seedLine(batchB);
   await seedBankTx(uploadFailed.id, 'failed', { errorCode: 'UPLOAD_FAILED', batchId: fileB });
@@ -460,7 +466,7 @@ test('portal: candidate SQL states every selection rule and only locks payment_l
   assert.match(sql, /bt\.payment_line_id = pl\.id AND bt\.status::text = ANY\(\$1::text\[\]\)/);
   assert.match(
     sql,
-    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.id IS NULL OR epb\.portal_batch_id IS NOT DISTINCT FROM pl\.batch_id\)/
+    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.portal_batch_id IS NULL OR epb\.portal_batch_id = pl\.batch_id\)/
   );
   assert.match(sql, /FOR UPDATE OF pl SKIP LOCKED/);
   assert.doesNotMatch(sql, /\b(UPDATE\s+payment_|INSERT|DELETE)\b/i);

@@ -341,7 +341,7 @@ test('sql: the bank query reads only non-secret payee columns and decrypts nothi
   const flat = UGANDA_BANK_CANDIDATES_SQL.replace(/\s+/g, ' ');
   assert.match(
     flat,
-    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.id IS NULL OR epb\.portal_batch_id IS NOT DISTINCT FROM pl\.batch_id\)/
+    /FROM bank_transactions bf LEFT JOIN equity_payment_batches epb ON epb\.id = bf\.batch_id WHERE bf\.payment_line_id = pl\.id AND bf\.channel = 'sftp_file' AND bf\.status::text = 'failed' AND bf\.equity_error_code IS DISTINCT FROM 'UPLOAD_FAILED' AND \(epb\.portal_batch_id IS NULL OR epb\.portal_batch_id = pl\.batch_id\)/
   );
   for (const col of ['holder_name', 'bank_code', 'swift_bic', 'currency', 'key_version', 'status']) {
     assert.match(UGANDA_BANK_CANDIDATES_SQL, new RegExp(`pba\\.${col}`));

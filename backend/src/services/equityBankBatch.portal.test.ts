@@ -308,10 +308,10 @@ async function selectedBankLineIds(portalBatchId: string): Promise<string[]> {
 test('rebatch: a bank-rejected line is selected again in a NEW portal batch, and stays excluded in the batch that was rejected', async () => {
   process.env.BANK_ACCOUNT_ENCRYPTION_KEY = ACCOUNT_KEY;
   const old = await seedBankBatch({ lines: [{}] });
-  const fresh = await seedBankBatch({ lines: [{}, {}, {}, {}, {}] });
+  const fresh = await seedBankBatch({ lines: [{}, {}, {}, {}, {}, {}] });
   const fileOld = await seedFileBatch(old.portalBatchId);
   const fileFresh = await seedFileBatch(fresh.portalBatchId);
-  const [resigned, rejectedTwice, rejectedHere, unlinked, uploadFailed] = fresh.lines;
+  const [resigned, rejectedTwice, rejectedHere, unlinked, uploadFailed, noPortalLink] = fresh.lines;
 
   // (a) rejected in the old batch, now in the fresh one: selected
   await seedLineTx(resigned, 'failed', { errorCode: 'VERFAL', fileBatchId: fileOld });
@@ -322,6 +322,8 @@ test('rebatch: a bank-rejected line is selected again in a NEW portal batch, and
   await seedLineTx(rejectedHere, 'failed', { errorCode: 'VERFAL', fileBatchId: fileFresh });
   // (c) rejected with no batch link: excluded (fail closed)
   await seedLineTx(unlinked, 'failed', { errorCode: 'VERFAL', fileBatchId: null });
+  // (c2) rejected, and the file batch exists but has no portal link (old payments path): excluded
+  await seedLineTx(noPortalLink, 'failed', { errorCode: 'VERFAL', fileBatchId: await seedFileBatch(null) });
   // our own upload failure never blocked
   await seedLineTx(uploadFailed, 'failed', { errorCode: 'UPLOAD_FAILED', fileBatchId: fileFresh });
 
