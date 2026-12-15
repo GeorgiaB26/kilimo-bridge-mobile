@@ -63,6 +63,10 @@ const PORTAL_MIGRATION_FILE = path.resolve(
   __dirname,
   '../../migrations/020_equity_portal_batches.sql'
 );
+const SALARY_MIGRATION_FILE = path.resolve(
+  __dirname,
+  '../../migrations/022_equity_salary_batches.sql'
+);
 
 export async function ensureEquityBatchTables(): Promise<void> {
   if (!fs.existsSync(MIGRATION_FILE)) {
@@ -75,6 +79,7 @@ export async function ensureEquityBatchTables(): Promise<void> {
   }
   await ensureEquityBatchRls();
   await ensureEquityPortalBatchSupport();
+  await ensureEquitySalaryBatchSupport();
 }
 
 /**
@@ -87,6 +92,20 @@ export async function ensureEquityPortalBatchSupport(): Promise<void> {
     throw new Error(`Missing migration file: ${PORTAL_MIGRATION_FILE}`);
   }
   const sql = fs.readFileSync(PORTAL_MIGRATION_FILE, 'utf8');
+  for (const statement of splitSqlStatements(sql)) {
+    await query(statement);
+  }
+}
+
+/**
+ * 022: equity_salary_batches (portal batch ids whose files carry _SD_ instead of _MD_), with RLS.
+ * Idempotent and additive. Must run after 019 (the RLS policies use is_banking() / is_platform()).
+ */
+export async function ensureEquitySalaryBatchSupport(): Promise<void> {
+  if (!fs.existsSync(SALARY_MIGRATION_FILE)) {
+    throw new Error(`Missing migration file: ${SALARY_MIGRATION_FILE}`);
+  }
+  const sql = fs.readFileSync(SALARY_MIGRATION_FILE, 'utf8');
   for (const statement of splitSqlStatements(sql)) {
     await query(statement);
   }

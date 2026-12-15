@@ -299,7 +299,7 @@ export async function seedPaymentsFile(
  * portal tables (nullable here so a test can also store NULL or an unknown value), the
  * per-country setting table (bank payments OFF by default, like production), and the REAL
  * migration 021 (payee_bank_accounts, bank_transactions payment_method / payee columns and the
- * wallet-vs-bank CHECK).
+ * wallet-vs-bank CHECK) and the REAL migration 022 (equity_salary_batches).
  */
 export async function addBankSchema(db: PGlite): Promise<void> {
   await db.exec(`
@@ -324,11 +324,19 @@ export async function addBankSchema(db: PGlite): Promise<void> {
     if (/^(BEGIN|COMMIT)$/i.test(statement.trim())) continue;
     await db.query(statement);
   }
+  // Migration 022 (equity_salary_batches). Its RLS policies call the portal's is_banking() /
+  // is_platform(); stand-ins here so the REAL file runs unchanged.
+  await db.exec(`
+    CREATE FUNCTION is_banking() RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+    CREATE FUNCTION is_platform() RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+  `);
+  const salarySql = fs.readFileSync(path.join(MIGRATIONS_DIR, '022_equity_salary_batches.sql'), 'utf8');
+  for (const statement of splitSqlStatements(salarySql)) await db.query(statement);
 }
 
 export async function resetBankTestDb(db: PGlite): Promise<void> {
   await resetPortalTestDb(db);
-  await db.exec('TRUNCATE bank_release_settings, payee_bank_accounts CASCADE');
+  await db.exec('TRUNCATE bank_release_settings, payee_bank_accounts, equity_salary_batches CASCADE');
 }
 
 export async function setBankPaymentsEnabled(db: PGlite, enabled: boolean, country = 'Uganda'): Promise<void> {
