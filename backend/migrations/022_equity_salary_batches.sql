@@ -1,14 +1,17 @@
--- Equity Bank (Uganda): flag a portal batch as SALARY so its file name carries _SD_ (Single Debit,
--- Multiple Credit) instead of _MD_. The CSV layout and field mapping are identical; only the file
--- name segment differs.
+-- Equity Bank (Uganda): flag a portal batch as SALARY so its file is built with template TMP221
+-- instead of TMP224. Per Equity no _SD_ filename marker is required with TMP221, so the file name
+-- middle segment stays the configured default (MD). The CSV layout, field mapping, PGP and SFTP
+-- handling are identical; only the template differs.
 --
 -- UAT-LEVEL MECHANISM: a salary batch is flagged by inserting its portal batch id here BEFORE the
--- batch is released/built. The bank builder (and the bank rebuild) look the id up; a row means SD,
--- no row means the configured default (MD). A proper salary type in the portal is a later change.
+-- batch is released/built. The bank builder looks the id up; a row means TMP221, no row means the
+-- configured template (TMP224). The effective template is stored in
+-- equity_payment_batches.template_id when the file is built, and a rebuild reads it from there.
+-- A proper salary type in the portal is a later change.
 --
 -- payment_batches is owned by the portal and is NOT touched. portal_batch_id is a plain UUID with
 -- no foreign key, for the same reason as in 020: the portal tables may be reshaped there, and this
--- flag (and the file names derived from it) must outlive any portal-side clean-up.
+-- flag (and the files derived from it) must outlive any portal-side clean-up.
 --
 -- Additive and idempotent. Apply via: npx tsx scripts/apply-equity-batches-migration.ts
 -- (runs after 018 / 019 / 020). The new table is created here, so RLS is enabled in this file.

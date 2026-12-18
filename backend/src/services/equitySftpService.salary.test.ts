@@ -1,7 +1,9 @@
 /**
- * Salary (SD) file-name marker for Equity Uganda BANK batches: a portal batch whose id is in
- * equity_salary_batches (migration 022) gets _SD_ in its file name instead of _MD_; nothing else
- * about the file changes. Covers build, stored name, upload name, rebuild and the fail-closed lookup.
+ * Salary template (TMP221) for Equity Uganda BANK batches: a portal batch whose id is in
+ * equity_salary_batches (migration 022) is built with template TMP221 instead of the configured
+ * TMP224. No _SD_ marker: the file name middle segment stays the configured default (MD). The CSV,
+ * PGP and SFTP handling are identical. Covers build, stored template_id/filename, upload name,
+ * rebuild and the fail-closed lookup.
  * (Named equitySftpService.* because it imports the SFTP service, like equitySftpService.bank.test.ts;
  * the SFTP-import safety test only allows files with that prefix.)
  *
@@ -324,8 +326,8 @@ async function buildFixed(salary: boolean) {
   assert.equal(result.batches.length, 1);
   const built = result.batches[0];
   const stored = (
-    await rows<{ filename: string; outbound_sha256: string }>(
-      'SELECT filename, outbound_sha256 FROM equity_payment_batches WHERE id = $1',
+    await rows<{ filename: string; outbound_sha256: string; template_id: string }>(
+      'SELECT filename, outbound_sha256, template_id FROM equity_payment_batches WHERE id = $1',
       [built.batchId]
     )
   )[0];
@@ -339,64 +341,70 @@ async function buildFixed(salary: boolean) {
 }
 
 // ---------------------------------------------------------------------------
-// Build: MD by default, SD for a flagged portal batch
+// Build: TMP224 by default, TMP221 for a flagged portal batch
 // ---------------------------------------------------------------------------
 
-test('salary: a portal batch with no salary row keeps _MD_ (unchanged output)', async () => {
+test('salary: a portal batch with no salary row keeps TMP224 and _MD_ (unchanged output)', async () => {
   const r = await buildFixed(false);
+  assert.match(r.built.filename, /^TMP224_/);
   assert.match(r.built.filename, /_MD_/);
   assert.doesNotMatch(r.built.filename, /_SD_/);
+  assert.equal(r.stored.template_id, 'TMP224');
   assert.equal(r.stored.filename, r.built.filename.replace(/\.pgp$/, ''), 'stored name = uploaded name');
-  // Golden values captured from main before this change: an MD batch is byte-identical to today.
+  // Golden values captured from main before this change: an unflagged batch is byte-identical to today.
   assert.equal(r.built.filename, 'TMP224_56010646936_56010646936_MD_23112026_DRAPIUSUG_ALL20261123121530.csv.pgp');
   assert.equal(r.stored.outbound_sha256, '97291a5076fb8e60cbad1721625da9bfb0de4e8027f9b27b99eb7a962422c4c7');
 });
 
-test('salary: a flagged portal batch gets _SD_ and NOTHING else about the file differs', async () => {
-  const md = await buildFixed(false);
-  const sd = await buildFixed(true);
+test('salary: a flagged portal batch uses TMP221, keeps _MD_, never _SD_, and the CSV is identical', async () => {
+  const plain = await buildFixed(false);
+  const salary = await buildFixed(true);
 
-  assert.match(sd.built.filename, /_SD_/);
-  assert.doesNotMatch(sd.built.filename, /_MD_/);
-  // The only difference in the name is the segment.
-  assert.equal(sd.built.filename, md.built.filename.replace('_MD_', '_SD_'));
-  assert.equal(sd.stored.filename, sd.built.filename.replace(/\.pgp$/, ''), 'stored name = uploaded name');
+  assert.match(salary.built.filename, /^TMP221_/);
+  assert.match(salary.built.filename, /_MD_/);
+  assert.doesNotMatch(salary.built.filename, /_SD_/);
+  assert.equal(salary.stored.template_id, 'TMP221', 'stored template is the effective one');
+  // The only difference in the name is the template.
+  assert.equal(salary.built.filename, plain.built.filename.replace(/^TMP224_/, 'TMP221_'));
+  assert.equal(salary.stored.filename, salary.built.filename.replace(/\.pgp$/, ''), 'stored name = uploaded name');
 
-  // CSV bytes, hash and references identical to the MD build.
-  assert.equal(sd.plaintext, md.plaintext);
-  assert.equal(sd.stored.outbound_sha256, md.stored.outbound_sha256);
-  assert.equal(createHash('sha256').update(sd.plaintext, 'utf8').digest('hex'), sd.stored.outbound_sha256);
-  assert.deepEqual(sd.refs, md.refs);
-  assert.deepEqual(sd.refs, ['SAL-REF-001', 'SAL-REF-002']);
-  assert.equal(sd.built.rowCount, md.built.rowCount);
-  assert.equal(sd.built.totalAmount, md.built.totalAmount);
+  // CSV bytes, hash and references identical to the unflagged build of the same lines.
+  assert.equal(salary.plaintext, plain.plaintext);
+  assert.equal(salary.stored.outbound_sha256, plain.stored.outbound_sha256);
+  assert.equal(createHash('sha256').update(salary.plaintext, 'utf8').digest('hex'), salary.stored.outbound_sha256);
+  assert.deepEqual(salary.refs, plain.refs);
+  assert.deepEqual(salary.refs, ['SAL-REF-001', 'SAL-REF-002']);
+  assert.equal(salary.built.rowCount, plain.built.rowCount);
+  assert.equal(salary.built.totalAmount, plain.built.totalAmount);
 });
 
-test('salary: SD is exactly "SD", whatever EQUITY_SFTP_FILENAME_MD says; MD batches keep the configured segment', async () => {
+test('salary: TMP221 is exactly "TMP221" whatever the configured template or filename segment is', async () => {
+  process.env.EQUITY_SFTP_TEMPLATE_ID = 'TMP999';
   process.env.EQUITY_SFTP_FILENAME_MD = 'XX';
   const plain = await buildFixed(false);
-  assert.match(plain.built.filename, /_XX_/);
+  assert.match(plain.built.filename, /^TMP999_.*_XX_/);
+  assert.equal(plain.stored.template_id, 'TMP999');
   const salary = await buildFixed(true);
-  assert.match(salary.built.filename, /_SD_/);
-  assert.doesNotMatch(salary.built.filename, /_XX_/);
+  assert.match(salary.built.filename, /^TMP221_.*_XX_/, 'template replaced, segment stays the configured one');
+  assert.equal(salary.stored.template_id, 'TMP221');
 });
 
-test('salary: the uploaded file name, the stored name and the rebuilt name agree for an SD batch', async () => {
+test('salary: the uploaded file name, the stored name and the rebuilt name agree for a flagged batch', async () => {
   const r = await buildFixed(true);
   const client = new FakeClient();
-  const sent = await sendBuiltBatches(r.built ? [r.built] : [], { createClient: () => client, query: sendQuery, env: SEND_ENV });
+  const sent = await sendBuiltBatches([r.built], { createClient: () => client, query: sendQuery, env: SEND_ENV });
   assert.equal(sent.uploaded, 1);
   assert.equal(client.putCalls.length, 1);
-  assert.match(client.putCalls[0], /_SD_/);
+  assert.match(client.putCalls[0], /\/TMP221_/);
   assert.equal(client.putCalls[0].split('/').pop(), `${r.stored.filename}.pgp`);
 
   const rebuilt = await rebuildBatchFile(r.built.batchId as string);
-  assert.equal(rebuilt.filename, r.built.filename);
+  assert.equal(rebuilt.filename, `${r.stored.filename}.pgp`, 'rebuilt name equals the stored name exactly');
   assert.equal(rebuilt.plaintext, r.plaintext);
   assert.equal(rebuilt.sha256, r.stored.outbound_sha256);
 });
 
-test('salary: two portal batches in one run each get their own segment', async () => {
+test('salary: two portal batches in one run, one flagged, each get their own template', async () => {
   const plain = await seedBankBatch({ lines: [{ ref: 'PLAIN-001' }] });
   const salary = await seedBankBatch({ lines: [{ ref: 'SALARY-001' }] });
   await flagSalary(salary.portalBatchId);
@@ -404,28 +412,32 @@ test('salary: two portal batches in one run each get their own segment', async (
   const result = ok(await buildUgandaBankBatches({ dryRun: false, now: NOW }));
   assert.equal(result.batches.length, 2);
 
-  const byPortal = new Map<string, { filename: string }>();
+  const byPortal = new Map<string, { filename: string; template: string }>();
   for (const b of result.batches) {
     const row = (
-      await rows<{ portal_batch_id: string; filename: string }>(
-        'SELECT portal_batch_id, filename FROM equity_payment_batches WHERE id = $1',
+      await rows<{ portal_batch_id: string; filename: string; template_id: string }>(
+        'SELECT portal_batch_id, filename, template_id FROM equity_payment_batches WHERE id = $1',
         [b.batchId]
       )
     )[0];
     assert.equal(row.filename, b.filename.replace(/\.pgp$/, ''));
-    byPortal.set(row.portal_batch_id, { filename: b.filename });
+    assert.ok(row.filename.startsWith(`${row.template_id}_`), 'stored template matches the file name');
+    byPortal.set(row.portal_batch_id, { filename: b.filename, template: row.template_id });
   }
-  assert.match(byPortal.get(plain.portalBatchId)!.filename, /_MD_/);
-  assert.doesNotMatch(byPortal.get(plain.portalBatchId)!.filename, /_SD_/);
-  assert.match(byPortal.get(salary.portalBatchId)!.filename, /_SD_/);
-  assert.doesNotMatch(byPortal.get(salary.portalBatchId)!.filename, /_MD_/);
+  const p = byPortal.get(plain.portalBatchId)!;
+  const sal = byPortal.get(salary.portalBatchId)!;
+  assert.equal(p.template, 'TMP224');
+  assert.match(p.filename, /^TMP224_.*_MD_/);
+  assert.equal(sal.template, 'TMP221');
+  assert.match(sal.filename, /^TMP221_.*_MD_/);
+  assert.doesNotMatch(p.filename + sal.filename, /_SD_/);
 
   // Both go out under their own names.
   const client = new FakeClient();
   const sent = await sendBuiltBatches(result.batches, { createClient: () => client, query: sendQuery, env: SEND_ENV });
   assert.equal(sent.uploaded, 2);
-  assert.equal(client.putCalls.filter((p) => /_SD_/.test(p)).length, 1);
-  assert.equal(client.putCalls.filter((p) => /_MD_/.test(p)).length, 1);
+  assert.equal(client.putCalls.filter((p) => /\/TMP221_/.test(p)).length, 1);
+  assert.equal(client.putCalls.filter((p) => /\/TMP224_/.test(p)).length, 1);
 });
 
 test('salary: a salary row for a different portal batch does not affect this one', async () => {
@@ -437,15 +449,17 @@ test('salary: a salary row for a different portal batch does not affect this one
 
   const result = ok(await buildUgandaBankBatches({ dryRun: false, now: NOW }));
   assert.equal(result.batches.length, 1);
-  assert.match(result.batches[0].filename, /_MD_/);
-  assert.doesNotMatch(result.batches[0].filename, /_SD_/);
+  assert.match(result.batches[0].filename, /^TMP224_.*_MD_/);
+  assert.doesNotMatch(result.batches[0].filename, /TMP221|_SD_/);
+  const t = await rows<{ template_id: string }>('SELECT template_id FROM equity_payment_batches');
+  assert.deepEqual(t.map((x) => x.template_id), ['TMP224']);
 });
 
-test('salary: a dry run reports the SD name too and still writes nothing', async () => {
+test('salary: a dry run reports the TMP221 name too and still writes nothing', async () => {
   const b = await seedBankBatch({ lines: [{}] });
   await flagSalary(b.portalBatchId);
   const result = ok(await buildUgandaBankBatches({ dryRun: true, now: NOW }));
-  assert.match(result.batches[0].filename, /_SD_/);
+  assert.match(result.batches[0].filename, /^TMP221_.*_MD_/);
   assert.equal(await count('equity_payment_batches'), 0);
   assert.equal(await count('bank_transactions'), 0);
 });
@@ -463,7 +477,7 @@ test('salary: the lookup runs inside the build transaction, on the same connecti
 // Fail closed
 // ---------------------------------------------------------------------------
 
-test('salary: a failing lookup fails the batch, builds and uploads nothing, and never falls back to MD', async () => {
+test('salary: a failing lookup fails the batch, builds and uploads nothing, and never falls back to TMP224', async () => {
   await seedBankBatch({ lines: [{}, {}] });
   failSalaryLookup = true;
 
@@ -476,7 +490,7 @@ test('salary: a failing lookup fails the batch, builds and uploads nothing, and 
   const { result } = await captureConsole(() => buildUgandaPortalAndBankBatches({ dryRun: false, now: NOW }));
   assert.equal(result.status, 'ok');
   const built = result as Extract<typeof result, { status: 'ok' }>;
-  assert.equal(built.batches.length, 0, 'no MD file was produced as a fallback');
+  assert.equal(built.batches.length, 0, 'no TMP224 file was produced as a fallback');
   const client = new FakeClient();
   const sent = await sendBuiltBatches(built.batches, { createClient: () => client, query: sendQuery, env: SEND_ENV });
   assert.equal(sent.uploaded, 0);
@@ -489,7 +503,7 @@ test('salary: a failing lookup fails the batch, builds and uploads nothing, and 
   assert.equal(again.batches.length, 1);
 });
 
-test('salary: a failing lookup for a SALARY batch also builds nothing (never an MD salary file)', async () => {
+test('salary: a failing lookup for a SALARY batch also builds nothing (never a TMP224 salary file)', async () => {
   const b = await seedBankBatch({ lines: [{}] });
   await flagSalary(b.portalBatchId);
   failSalaryLookup = true;
@@ -526,26 +540,36 @@ test('salary: a failing lookup in a run with a wallet batch leaves the wallet fi
 // Rebuild
 // ---------------------------------------------------------------------------
 
-test('salary: rebuilding an MD batch is unchanged (name and bytes)', async () => {
+test('salary: rebuilding an unflagged batch is unchanged (name and bytes)', async () => {
   const r = await buildFixed(false);
   const rebuilt = await rebuildBatchFile(r.built.batchId as string);
   assert.equal(rebuilt.filename, r.built.filename);
-  assert.match(rebuilt.filename, /_MD_/);
+  assert.match(rebuilt.filename, /^TMP224_.*_MD_/);
   assert.equal(rebuilt.plaintext, r.plaintext);
 });
 
-test('salary: a rebuild refuses when the flag changed since the build (the name would no longer match)', async () => {
-  const sd = await buildFixed(true);
-  await db.query('DELETE FROM equity_salary_batches WHERE portal_batch_id = $1', [sd.portalBatchId]);
-  await assert.rejects(rebuildBatchFile(sd.built.batchId as string), /does not match stored/);
+test('salary: a flag change after the build never renames a rebuilt file', async () => {
+  // Flagged at build, flag removed afterwards: still TMP221, same name, same bytes.
+  const sal = await buildFixed(true);
+  await db.query('DELETE FROM equity_salary_batches WHERE portal_batch_id = $1', [sal.portalBatchId]);
+  const rebuiltSal = await rebuildBatchFile(sal.built.batchId as string);
+  assert.equal(rebuiltSal.filename, `${sal.stored.filename}.pgp`);
+  assert.match(rebuiltSal.filename, /^TMP221_/);
+  assert.equal(rebuiltSal.plaintext, sal.plaintext);
 
-  const md = await buildFixed(false);
-  await flagSalary(md.portalBatchId);
-  await assert.rejects(rebuildBatchFile(md.built.batchId as string), /does not match stored/);
+  // Unflagged at build, flagged afterwards: still TMP224.
+  const plain = await buildFixed(false);
+  await flagSalary(plain.portalBatchId);
+  const rebuiltPlain = await rebuildBatchFile(plain.built.batchId as string);
+  assert.equal(rebuiltPlain.filename, `${plain.stored.filename}.pgp`);
+  assert.match(rebuiltPlain.filename, /^TMP224_/);
 });
 
-test('salary: a failing lookup during a rebuild throws (no MD fallback)', async () => {
+test('salary: a rebuild reads the stored template and does not consult the salary flag at all', async () => {
   const r = await buildFixed(true);
-  failSalaryLookup = true;
-  await assert.rejects(rebuildBatchFile(r.built.batchId as string), /simulated salary lookup failure/);
+  executed = [];
+  failSalaryLookup = true; // would throw if the rebuild touched equity_salary_batches
+  const rebuilt = await rebuildBatchFile(r.built.batchId as string);
+  assert.equal(rebuilt.filename, `${r.stored.filename}.pgp`);
+  assert.ok(!executed.some((q) => /equity_salary_batches/.test(q)));
 });
