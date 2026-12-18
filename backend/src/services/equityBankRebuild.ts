@@ -19,7 +19,6 @@ import { isBankRail, resolveBankRailSettings, type BankRail } from './equityBank
 import { generateBankBatchFile, type BankFileLine, type BankFileSettings } from './equityBankFile';
 import { assertBankPaymentsEnabled } from './equityBankGate';
 import { encryptPayloadForEquity } from './equityPgpService';
-import { EQUITY_SALARY_FILENAME_SEGMENT, isSalaryEquityBatch } from './equitySalaryBatch';
 import { PayeeBankAccountError, decryptPayeeAccountForFileBuild } from './payeeBankAccountService';
 
 export type BankRebuildBatch = {
@@ -84,19 +83,14 @@ export async function rebuildBankBatchFile(
     throw new Error(`Equity batch ${batchId}: transaction currencies do not match the batch; cannot rebuild`);
   }
 
-  // Same salary lookup as at build time. A failing lookup throws (never a fallback to MD). If the
-  // flag changed since the build, the rebuilt name no longer matches the stored one and the
-  // check below refuses the rebuild.
-  const isSalary = await isSalaryEquityBatch(getPool(), batchId);
-
   const resolved = resolveBankRailSettings(rail, currency);
   const settings: BankFileSettings = {
     customerId: batch.customer_id,
+    // Stored on the batch at build time (TMP221 for a salary batch), never re-derived from the
+    // salary flag: a flag change after the build cannot rename the file.
     templateId: batch.template_id,
     entityCode: batch.entity_code,
-    filenameMiddleSegment: isSalary
-      ? EQUITY_SALARY_FILENAME_SEGMENT
-      : process.env.EQUITY_SFTP_FILENAME_MD?.trim() || 'MD',
+    filenameMiddleSegment: process.env.EQUITY_SFTP_FILENAME_MD?.trim() || 'MD',
     rail,
     currency,
     // The account the file was built with: stored on the batch, never re-read from the environment.

@@ -57,7 +57,7 @@ import { isBankPaymentsEnabled } from './equityBankGate';
 import { EQUITY_UG_MAX_LINES_PER_FILE, type EquityGeneratedBatchFile } from './equityCsvGenerator';
 import { encryptPayloadForEquity, loadEquityPublicKeyFromEnv } from './equityPgpService';
 import { PayeeBankAccountError, decryptPayeeAccountForFileBuild } from './payeeBankAccountService';
-import { EQUITY_SALARY_FILENAME_SEGMENT, isSalaryPortalBatch } from './equitySalaryBatch';
+import { EQUITY_SALARY_TEMPLATE_ID, isSalaryPortalBatch } from './equitySalaryBatch';
 
 /** Same channel and blocking statuses as the wallet builder (kept local so that file is untouched). */
 const SFTP_CHANNEL = 'sftp_file';
@@ -237,9 +237,10 @@ export async function buildUgandaBankBatches(params: {
     for (const planned of plan.files) {
       const resolved = settingsFor(planned.rail, planned.currency);
       if (!resolved.ok) throw new Error('bank rail settings changed during the run'); // cannot happen
-      // Salary batches (portal batch id in equity_salary_batches) get _SD_ in the file name. Same
+      // Salary batches (portal batch id in equity_salary_batches) use template TMP221 instead of
+      // the configured one (TMP224); the file name segment stays the configured default. Same
       // connection and transaction as the rest of the build. A failing lookup throws: the run is
-      // rolled back and nothing is built or uploaded, never silently falling back to MD.
+      // rolled back and nothing is built or uploaded, never silently falling back to TMP224.
       const isSalary = await isSalaryPortalBatch(client, planned.portalBatchId);
       const settings: BankFileSettings = fileSettings(config, resolved.settings, isSalary);
       const generatedAt = chunkGeneratedAt(now, chunkOffset + fileIndex);
@@ -452,9 +453,9 @@ function fileSettings(
 ): BankFileSettings {
   return {
     customerId: config.customerId,
-    templateId: config.templateId,
+    templateId: isSalary ? EQUITY_SALARY_TEMPLATE_ID : config.templateId,
     entityCode: config.entityCode,
-    filenameMiddleSegment: isSalary ? EQUITY_SALARY_FILENAME_SEGMENT : config.filenameMiddleSegment,
+    filenameMiddleSegment: config.filenameMiddleSegment,
     rail: rail.rail,
     currency: rail.currency,
     debitAccountNo: rail.debitAccountNo,
@@ -492,7 +493,9 @@ async function insertBatch(
     [
       batchId,
       config.customerId,
-      config.templateId,
+      // The EFFECTIVE template of this file (TMP221 for salary), so the stored row matches the
+      // uploaded name and a rebuild reads the same value back.
+      settings.templateId,
       config.entityCode,
       file.filename,
       sequenceNo,
