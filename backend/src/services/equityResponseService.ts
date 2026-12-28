@@ -745,6 +745,18 @@ async function processFile(
   });
 }
 
+/** Run one poll step; on failure tag the same error with `pollStep` for the scheduler log. */
+async function atStep<T>(pollStep: string, run: () => T | Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof Error && Object.isExtensible(err)) {
+      Object.defineProperty(err, 'pollStep', { value: pollStep, configurable: true });
+    }
+    throw err;
+  }
+}
+
 /**
  * Poll Equity's inbound directory once and apply new ACK / NACK / PSR files.
  * Returns counts only. Not wired to any route or scheduler.
@@ -765,21 +777,19 @@ export async function runEquityResponsePoll(
   const audit = deps.audit ?? logAudit;
   const secret = env.EQUITY_SFTP_PASSWORD;
 
-  const config = loadEquitySftpConfig(env);
+  const config = await atStep('config', () => loadEquitySftpConfig(env));
   const counts = emptyCounts();
 
   // ONE connection attempt; a failure here throws and nothing else happens.
-  const client = await connectEquitySftp(config, deps);
+  const client = await atStep('sftp_connect', () => connectEquitySftp(config, deps));
   try {
-    const listing = await withTimeout(
-      client.list(config.inboundDir),
-      EQUITY_SFTP_OPERATION_TIMEOUT_MS,
-      'list'
+    const listing = await atStep('sftp_list', () =>
+      withTimeout(client.list(config.inboundDir), EQUITY_SFTP_OPERATION_TIMEOUT_MS, 'list')
     );
-    const inbound = pickInboundResponseFiles(listing);
+    const inbound = await atStep('sftp_list', () => pickInboundResponseFiles(listing));
     counts.filesSeen = inbound.length;
 
-    const stored = await findStoredFilenames(query, inbound.map((f) => f.name));
+    const stored = await atStep('db_lookup', () => findStoredFilenames(query, inbound.map((f) => f.name)));
     const fresh = inbound.filter((f) => !stored.has(f.name));
     counts.filesNew = fresh.length;
 
