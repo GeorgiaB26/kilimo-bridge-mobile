@@ -21,6 +21,7 @@
  */
 import { getEastAfricaTimeParts } from './equityCountryConfig';
 import {
+  describeError,
   runEquityBatchCycle,
   runEquityPortalBatchCycle,
   type EquityBatchCycleResult,
@@ -230,6 +231,55 @@ const POLL_COUNT_KEYS = [
 
 let active: EquitySchedulerHandle | null = null;
 
+/**
+ * `step=<pollStep> message="<redacted>"` for the poll error line. Secrets are removed before
+ * describeError collapses whitespace and caps the length.
+ */
+function pollErrorDetail(err: unknown, env: NodeJS.ProcessEnv): string {
+  const e = err as { cause?: unknown; pollStep?: unknown } | null;
+  const text = (v: unknown): string =>
+    v instanceof Error ? v.message : typeof v === 'string' ? v : '';
+  let raw = text(err);
+  if (e?.cause) raw += ` (cause: ${text(e.cause) || 'unknown error'})`;
+
+  const dbUrl = env.DATABASE_URL?.trim() ?? '';
+  const secrets: Array<string | undefined> = [
+    env.EQUITY_SFTP_PASSWORD,
+    env.EQUITY_PGP_PASSPHRASE,
+    env.DATABASE_URL,
+    dbUrl,
+  ];
+
+  // Database password as written in the URL, as the URL parser encodes it, and decoded.
+  const passwords = [/^[a-z][a-z0-9+.-]*:\/\/[^:/?#@]*:([^@]*)@/i.exec(dbUrl)?.[1]];
+  try {
+    passwords.push(new URL(dbUrl).password);
+  } catch {
+    /* no parseable database URL */
+  }
+  for (const pw of passwords) {
+    if (!pw) continue;
+    secrets.push(pw);
+    try {
+      secrets.push(decodeURIComponent(pw));
+    } catch {
+      /* not valid percent-encoding */
+    }
+  }
+
+  // Longest first, so a shorter secret cannot split a longer one.
+  const present = [...new Set(secrets.filter((s): s is string => !!s))].sort((a, b) => b.length - a.length);
+  for (const s of present) raw = raw.split(s).join('[redacted]');
+
+  raw = raw
+    .replace(/postgres(?:ql)?:\/\/\S+/gi, '[redacted]')
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)/g, '[redacted]')
+    .replace(/[A-Za-z0-9+/]{80,}={0,2}/g, '[redacted]');
+
+  const step = typeof e?.pollStep === 'string' ? e.pollStep : 'unknown';
+  return `step=${step} message=${JSON.stringify(describeError(raw))}`;
+}
+
 export function startEquityScheduler(deps: EquitySchedulerDeps = {}): EquitySchedulerHandle | null {
   if (active) return active;
 
@@ -336,7 +386,7 @@ export function startEquityScheduler(deps: EquitySchedulerDeps = {}): EquitySche
       }
     } catch (err) {
       try {
-        logError(errorLine('poll', err));
+        logError(`${errorLine('poll', err)} ${pollErrorDetail(err, env)}`);
       } catch {
         /* never let logging crash the process */
       }

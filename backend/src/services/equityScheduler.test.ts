@@ -11,8 +11,8 @@ import {
   type EquitySchedulerDeps,
   type EquitySchedulerTimers,
 } from './equityScheduler';
-import type { EquityBatchCycleResult } from './equitySftpService';
-import type { EquityResponsePollResult } from './equityResponseService';
+import type { EquityBatchCycleResult, SftpClientLike } from './equitySftpService';
+import { runEquityResponsePoll, type EquityResponsePollResult } from './equityResponseService';
 
 // EAT = UTC+3, no DST. 2026-11-12 is a Thursday.
 const eat = (date: string, hhmm: string): Date => new Date(`${date}T${hhmm}:00+03:00`);
@@ -596,7 +596,130 @@ test('poll: a poll that throws does not stop later polls', async () => {
   await h.pollTick();
   await h.pollTick();
   assert.equal(calls, 2);
-  assert.deepEqual(h.errors, ['[equity-scheduler] poll status=error error=Error']);
+  assert.deepEqual(h.errors, [
+    '[equity-scheduler] poll status=error error=Error step=unknown message="sftp down"',
+  ]);
+});
+
+const POLL_ONLY: NodeJS.ProcessEnv = { EQUITY_RESPONSE_POLL_ENABLED: 'true' };
+
+/** The single error line logged when the poll throws `err`. */
+async function pollErrorLine(err: unknown, env: NodeJS.ProcessEnv = {}): Promise<string> {
+  const h = start({ ...POLL_ONLY, ...env }, eat(THU, '09:00'), {
+    runPoll: async () => {
+      throw err;
+    },
+  });
+  await h.pollTick();
+  assert.equal(h.errors.length, 1);
+  return h.errors[0];
+}
+
+const FAKE_DB_PASSWORD_RAW = 'fake%40db%2Fpass';
+const FAKE_DB_PASSWORD_DECODED = 'fake@db/pass';
+const FAKE_DB_URL = `postgresql://fakeuser:${FAKE_DB_PASSWORD_RAW}@db.example.test:5432/fakedb`;
+
+const REDACTION_CASES: Array<{ name: string; env: NodeJS.ProcessEnv; secret: string }> = [
+  { name: 'SFTP password', env: { EQUITY_SFTP_PASSWORD: 'fake-sftp-password' }, secret: 'fake-sftp-password' },
+  { name: 'PGP passphrase', env: { EQUITY_PGP_PASSPHRASE: 'fake pgp passphrase' }, secret: 'fake pgp passphrase' },
+  {
+    name: 'DATABASE_URL',
+    env: { DATABASE_URL: 'host=db.example.test password=fake-literal-db' },
+    secret: 'host=db.example.test password=fake-literal-db',
+  },
+  { name: 'DATABASE_URL password (raw)', env: { DATABASE_URL: FAKE_DB_URL }, secret: FAKE_DB_PASSWORD_RAW },
+  {
+    name: 'DATABASE_URL password (URL-decoded)',
+    env: { DATABASE_URL: FAKE_DB_URL },
+    secret: FAKE_DB_PASSWORD_DECODED,
+  },
+  { name: 'postgres URL', env: {}, secret: 'postgres://fakeuser:fakepass@other.example.test/fakedb' },
+  { name: 'postgresql URL', env: {}, secret: 'postgresql://fakeuser:fakepass@other.example.test/fakedb' },
+  {
+    name: 'PGP key block',
+    env: {},
+    secret: '-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake-key-material\n-----END PGP PRIVATE KEY BLOCK-----',
+  },
+  {
+    name: 'PEM key block',
+    env: {},
+    secret: '-----BEGIN PRIVATE KEY-----\nfake-key-material\n-----END PRIVATE KEY-----',
+  },
+  { name: 'long base64 string', env: {}, secret: 'ZmFrZQ+/'.repeat(12) + '==' },
+];
+
+for (const c of REDACTION_CASES) {
+  test(`poll error: redacts ${c.name}`, async () => {
+    const line = await pollErrorLine(new Error(`before ${c.secret} after`), c.env);
+    assert.equal(
+      line,
+      '[equity-scheduler] poll status=error error=Error step=unknown message="before [redacted] after"'
+    );
+  });
+}
+
+test('poll error: redacts an unterminated key block and secrets in the cause', async () => {
+  const open = await pollErrorLine(new Error('bad key -----BEGIN PGP PRIVATE KEY BLOCK-----\nfake-key-material'));
+  assert.ok(open.endsWith('message="bad key [redacted]"'), open);
+
+  const err = Object.assign(new Error('outer'), { cause: new Error('inner fake-sftp-password') });
+  const line = await pollErrorLine(err, { EQUITY_SFTP_PASSWORD: 'fake-sftp-password' });
+  assert.ok(line.endsWith('message="outer (cause: inner [redacted])"'), line);
+});
+
+test('poll error: names the failing step for sftp_connect and db_lookup', async () => {
+  const env: NodeJS.ProcessEnv = {
+    ...POLL_ONLY,
+    EQUITY_SFTP_HOST: 'sftp.example.test',
+    EQUITY_SFTP_USERNAME: 'fake-user',
+    EQUITY_SFTP_PASSWORD: 'fake-sftp-password',
+    EQUITY_SFTP_HOST_KEY_SHA256: 'SHA256:' + 'A'.repeat(43),
+  };
+  const unused = async (): Promise<never> => {
+    throw new Error('not used');
+  };
+  const fakeClient = (connectError?: Error): SftpClientLike => ({
+    on: () => undefined,
+    connect: async () => {
+      if (connectError) throw connectError;
+    },
+    list: async () => [{ name: 'ACK__fake.csv', size: 10, type: '-' }],
+    get: unused,
+    put: unused,
+    stat: unused,
+    delete: unused,
+    end: async () => undefined,
+  });
+
+  const connect = start(env, eat(THU, '09:00'), {
+    runPoll: () =>
+      runEquityResponsePoll(
+        {},
+        { env, createClient: () => fakeClient(new Error('login refused')), query: unused }
+      ),
+  });
+  await connect.pollTick();
+  assert.deepEqual(connect.errors, [
+    '[equity-scheduler] poll status=error error=Error step=sftp_connect message="SFTP connection failed: login refused"',
+  ]);
+
+  const db = start(env, eat(THU, '09:00'), {
+    runPoll: () =>
+      runEquityResponsePoll(
+        {},
+        {
+          env,
+          createClient: () => fakeClient(),
+          query: async () => {
+            throw new Error('database unavailable');
+          },
+        }
+      ),
+  });
+  await db.pollTick();
+  assert.deepEqual(db.errors, [
+    '[equity-scheduler] poll status=error error=Error step=db_lookup message="database unavailable"',
+  ]);
 });
 
 test("poll: 'disabled' result is only logged", async () => {
